@@ -1,0 +1,142 @@
+# message
+
+`message` 是一个用 Go 写的小工具：像 `time(1)` 一样把它放在命令前面，命令结束后把执行结果推送到**企业微信**和/或**飞书**群机器人。
+
+```console
+$ MESSAGE_ROBOT=wecom:<key>,feishu:<token> message -- make -j8
+```
+
+命令的输出会原样透传到终端（stdout/stderr 不截获），`message` 自身的退出码与被执行命令完全一致，因此可以直接放进脚本、CI、crontab 里，不影响原有判断逻辑。
+
+## 特性
+
+- 命令执行完毕后推送：命令及参数、开始时间、完成时间、耗时、退出码、主机名、特殊说明
+- 企业微信（markdown 消息 + 红色/绿色标题）与飞书（交互式卡片，卡片被禁用时自动回退纯文本）
+- 运行时**零第三方依赖**，单个静态二进制
+- 多平台交叉编译：Linux / macOS / Windows × amd64 / arm64（GitHub Actions 打 tag 自动发布）
+- 推送失败只打印到 stderr，不改变命令本身的退出码
+
+## 安装
+
+### 下载二进制
+
+从 [Releases](https://github.com/taylor840326/message/releases) 下载对应平台压缩包，解压后放到 `PATH` 里：
+
+```console
+$ tar -xzf message-v0.1.0-linux-amd64.tar.gz
+$ sudo install -m 0755 message /usr/local/bin/message
+```
+
+### 从源码安装
+
+```console
+$ go install github.com/taylor840326/message@latest
+```
+
+## 用法
+
+```console
+message [选项] -- <命令> [参数...]
+message [选项] <命令> [参数...]
+```
+
+`message` 会解析自己的选项，遇到第一个非选项参数（或 `--`）后，剩下的全部原样交给子进程。因此子命令自己的参数即使和 `message` 的选项同名也不会被误吃：
+
+```console
+$ message -- ls --version   # --version 属于 ls
+```
+
+选项：
+
+| 选项 | 说明 |
+| --- | --- |
+| `-dry-run` | 只把将要发送的内容打印出来，不真正发送 |
+| `-quiet` | 不打印推送成功信息 |
+| `-timeout 10s` | 单次推送的超时时间 |
+| `-version` | 打印版本号 |
+
+### 环境变量
+
+| 变量 | 说明 |
+| --- | --- |
+| `MESSAGE_ROBOT` | **必填**。机器人凭证，见下方格式；未设置时只执行命令、不推送 |
+| `MESSAGE_BODY` | 特殊说明，会出现在消息最后一行；未设置时该行留空 |
+
+`MESSAGE_ROBOT` 支持以下写法，多个渠道用逗号分隔，会并发推送：
+
+```console
+# 1) 渠道:token（推荐）
+MESSAGE_ROBOT=wecom:<企业微信key>,feishu:<飞书token>
+
+# 2) 等号形式，用分号分隔
+MESSAGE_ROBOT="wecom=<key>;feishu=<token>"
+
+# 3) JSON
+MESSAGE_ROBOT='{"wecom":"<key>","feishu":"<token>"}'
+
+# 4) 直接给完整 webhook 地址（适合网关/代理转发）
+MESSAGE_ROBOT="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>"
+MESSAGE_ROBOT="https://open.feishu.cn/open-apis/bot/v2/hook/<token>"
+```
+
+渠道前缀支持 `wecom` / `wx` / `qywx` / `企业微信` 与 `feishu` / `lark` / `fs` / `飞书`。不带前缀的裸 token 无法判断渠道，会直接报错。
+
+### 推送效果
+
+```
+✅ 命令执行完成
+命令：`make -j8`
+开始：2026-12-14 12:00:00 +0800
+完成：2026-12-14 12:03:20 +0800
+耗时：3m20s
+退出码：0
+主机：builder-01
+特殊说明：每日构建
+```
+
+命令失败时标题变成 `❌ 命令执行失败（退出码 N）`，飞书卡片标题变红；命令被杀掉时是 `⚠️ 命令被中断（signal: killed）`。
+
+### 退出码
+
+| 场景 | 退出码 |
+| --- | --- |
+| 命令执行成功 | `0` |
+| 命令执行失败 | 命令本身的退出码 |
+| 命令被信号中断 | `128 + 信号值`（如 SIGKILL → `137`） |
+| 命令无法启动（不存在、无权限） | `127` |
+| `message` 参数错误 | `2` |
+| 推送失败 | 不改变退出码，只在 stderr 提示 |
+
+### 先预览，再发送
+
+```console
+$ MESSAGE_ROBOT=wecom:demo MESSAGE_BODY="每日构建" message -dry-run -- sh -c 'echo hi; sleep 1'
+```
+
+## 企业微信 / 飞书机器人怎么建
+
+- 企业微信：群聊 → 右上角 `...` → 群机器人 → 添加 → 复制 Webhook 里的 `key`。
+- 飞书：群设置 → 群机器人 → 添加自定义机器人 → 复制 Webhook 地址里最后一段（去掉 `https://open.feishu.cn/open-apis/bot/v2/hook/`）。若机器人开了「签名校验」，本工具不负责签名，请在机器人设置里关闭，或改用免签名的自定义机器人。
+
+## 本地开发
+
+```console
+$ make check   # gofmt + go vet + go test
+$ make build   # 产出 bin/message
+$ make dist    # 交叉编译 6 个平台到 dist/
+```
+
+## 发布
+
+打 tag 即触发 GitHub Actions 编译并创建 Release：
+
+```console
+$ git tag v0.1.0
+$ git push origin v0.1.0
+```
+
+产物：`message-v0.1.0-{linux,darwin,windows}-{amd64,arm64}`（Windows 为 `.zip`，其余为 `.tar.gz`），附 `checksums.txt`。
+
+## License
+
+[MIT](LICENSE)

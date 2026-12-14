@@ -1,0 +1,102 @@
+package notify
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+)
+
+type feishuResponse struct {
+	Code          int    `json:"code"`
+	Msg           string `json:"msg"`
+	StatusCode    int    `json:"StatusCode"`
+	StatusMessage string `json:"StatusMessage"`
+}
+
+func (r feishuResponse) ok() bool {
+	return r.Code == 0 && r.StatusCode == 0
+}
+
+func (r feishuResponse) describe() string {
+	switch {
+	case r.StatusMessage != "":
+		return fmt.Sprintf("StatusCode=%d StatusMessage=%s", r.StatusCode, limit(r.StatusMessage, 300))
+	case r.Msg != "":
+		return fmt.Sprintf("code=%d msg=%s", r.Code, limit(r.Msg, 300))
+	}
+	return fmt.Sprintf("code=%d StatusCode=%d", r.Code, r.StatusCode)
+}
+
+// feishuCard builds an interactive card; Feishu renders it much better than a
+// plain text message, especially the colored header for failures.
+func (m Message) feishuCard() map[string]any {
+	template := "green"
+	switch {
+	case m.Signal != "" && !m.Succeeded():
+		template = "orange"
+	case !m.Succeeded():
+		template = "red"
+	}
+	return map[string]any{
+		"config": map[string]any{"wide_screen_mode": true},
+		"header": map[string]any{
+			"template": template,
+			"title": map[string]any{
+				"tag":     "plain_text",
+				"content": m.Title(),
+			},
+		},
+		"elements": []any{
+			map[string]any{
+				"tag":  "div",
+				"text": map[string]any{"tag": "lark_md", "content": m.CardBody()},
+			},
+		},
+	}
+}
+
+func (e Endpoint) sendFeishu(ctx context.Context, m Message) error {
+	cardBody, err := json.Marshal(map[string]any{
+		"msg_type": "interactive",
+		"card":     m.feishuCard(),
+	})
+	if err != nil {
+		return fmt.Errorf("编码飞书卡片消息失败: %w", err)
+	}
+
+	status, respBody, err := postJSON(ctx, e.webhookURL(), cardBody)
+	if err != nil {
+		return err
+	}
+	cardErr := checkFeishu(status, respBody)
+	if cardErr == nil {
+		return nil
+	}
+
+	// A custom-bot app that has card messages switched off rejects the card but
+	// still accepts plain text, so fall back rather than losing the report.
+	textBody, merr := json.Marshal(map[string]any{
+		"msg_type": "text",
+		"content":  map[string]string{"text": m.Text()},
+	})
+	if merr != nil {
+		return fmt.Errorf("编码飞书文本消息失败: %w", merr)
+	}
+	status, respBody, err = postJSON(ctx, e.webhookURL(), textBody)
+	if err != nil {
+		return err
+	}
+	if err := checkFeishu(status, respBody); err != nil {
+		return fmt.Errorf("飞书卡片与文本消息均发送失败（卡片: %v；文本: %v）", cardErr, err)
+	}
+	return nil
+}
+
+func checkFeishu(status int, respBody []byte) error {
+	var r feishuResponse
+	_ = json.Unmarshal(respBody, &r)
+	if status != 200 || !r.ok() {
+		return fmt.Errorf("飞书返回失败: http=%d %s", status, r.describe())
+	}
+	return nil
+}

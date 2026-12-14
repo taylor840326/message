@@ -1,0 +1,18 @@
+# Binaries
+/bin/
+/dist/
+/message
+/message.exe
+
+# Go test / build artifacts
+*.test
+*.out
+coverage.*
+
+# Local Go cache (set GOCACHE to a workspace path when ~/Library/Caches is unavailable)
+.gocache*/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
