@@ -1,69 +1,75 @@
-# 03 · 架构
+English | [简体中文](zh-CN/03-architecture.md)
 
-本文回答「代码怎么组织、怎么扩展、怎么发出去」。设计取舍见 [02-design.md](02-design.md)。
+# 03 · Architecture
 
-## 1. 组件视图
+This document answers "how the code is organized, how it is extended, and how it is shipped". For design trade-offs, see [02-design.md](02-design.md).
+
+## 1. Component view
 
 ```
-┌──────────────────────────────────────────────────────────────────────┐
-│                     cmd/message（main，仅接线）                      │
-│                      main() → os.Exit(run(...))                      │
-│         run 把 args 与 stdin/stdout/stderr 交给 message.Main         │
-└───────┬──────────────────────────┬───────────────────────────────────┘
-        │ os/exec（stdio 继承）    │ 调用
-        ▼                          ▼
-┌───────────────┐        ┌──────────────────────────────────────────────┐
-│ 被包装的命令   │        │              notify（公开库）                │
-│ 任意程序       │        │  ParseRobots → []Endpoint                    │
-│ stdin/stdout/  │        │  Message.Text()/Markdown()/CardBody()        │
-│ stderr 直连终端│        │  Endpoint.Send(ctx)                          │
-└───────────────┘        └───────┬───────────────────────┬──────────────┘
-                                 ▼                       ▼
-                        ┌────────────────┐      ┌────────────────┐
-                        │ 企业微信 webhook│      │  飞书 webhook  │
-                        │ ?key=<key>     │      │ /hook/<token>  │
-                        └────────────────┘      └────────────────┘
+┌────────────────────────────────────────────────────────────────────────┐
+│                    cmd/message (main, wiring only)                     │
+│                       main() → os.Exit(run(...))                       │
+│         run hands args and stdin/stdout/stderr to message.Main         │
+└───────┬─────────────────────────────┬──────────────────────────────────┘
+        │ os/exec (stdio inherited)   │ calls
+        ▼                             ▼
+┌───────────────────┐     ┌──────────────────────────────────────────────┐
+│  wrapped command  │     │           notify (public library)            │
+│    any program    │     │ ParseRobots → []Endpoint                     │
+│   stdin/stdout/   │     │ Message.Text()/Markdown()/CardBody()         │
+│ stderr → terminal │     │ Endpoint.Send(ctx)                           │
+└───────────────────┘     └──────────┬───────────────────────┬───────────┘
+                                     ▼                       ▼
+                            ┌─────────────────┐     ┌─────────────────┐
+                            │  WeCom webhook  │     │  Feishu webhook │
+                            │    ?key=<key>   │     │  /hook/<token>  │
+                            └─────────────────┘     └─────────────────┘
 ```
 
-两条数据流在 `message.Main` 里交汇，`notify` 完全不知道「命令是怎么跑的」，`message` 也完全不知道「消息是怎么发出去的」，`cmd/message` 什么都不知道——它只把进程的 stdio 与退出码交给 `message.Main`。这是本项目的唯一分层。
+The two data flows meet in `message.Main`. `notify` knows nothing about "how the command was run", `message` knows nothing about "how the message is sent", and `cmd/message` knows nothing at all—it only hands the process's stdio and exit code to `message.Main`. This is the project's only layering.
 
-## 2. 目录与职责
+The documentation follows the same English-first split: `docs/` holds the English documents (this file set) with the Chinese mirror under `docs/zh-CN/`, and the repository root pairs `README.md` (English) with `README.zh-CN.md` (Chinese).
+
+## 2. Directory layout and responsibilities
 
 ```
 message/
 ├── cmd/
 │   └── message/
-│       ├── main.go              # package main：main() → os.Exit(run(...))，run 转发给 message.Main
-│       └── main_test.go         # CLI 级测试：flag/help/--/退出码/dry-run
-├── message.go                   # package message：Version、usageText、Main（CLI 编排）
-├── exec.go                      # Result、Execute/ExecuteWith、ExitStatus、Hostname
-├── shell.go                     # JoinCommand、ShellQuote
-├── send.go                      # Report、SendAll、Notify、PrintDryRun
-├── shell_test.go                # JoinCommand/ShellQuote 单测
-├── exec_test.go                 # 执行器：退出码、启动失败、空 argv
-├── send_test.go                 # Report 映射、SendAll 下标对齐、dry-run 渲染
-├── notify/                      # 公开通知包（原 internal/notify）
-│   ├── notify.go                # 模型、渲染、配置解析、HTTP 传输、脱敏
-│   ├── wecom.go                 # 企业微信协议（markdown 消息）
-│   ├── feishu.go                # 飞书协议（卡片 + 文本回退）
-│   └── notify_test.go           # httptest 协议测试
-├── go.mod                       # module github.com/taylor840326/message，go 1.22，零依赖
-├── docs/                        # 本文档
+│       ├── main.go              # package main: main() → os.Exit(run(...)); run forwards to message.Main
+│       └── main_test.go         # CLI-level tests: flag/help/--/exit code/dry-run
+├── message.go                   # package message: Version, usageText, Main (CLI orchestration)
+├── exec.go                      # Result, Execute/ExecuteWith, ExitStatus, Hostname
+├── shell.go                     # JoinCommand, ShellQuote
+├── send.go                      # Report, SendAll, Notify, PrintDryRun
+├── shell_test.go                # JoinCommand/ShellQuote unit tests
+├── exec_test.go                 # executor: exit codes, start failure, empty argv
+├── send_test.go                 # Report mapping, SendAll index alignment, dry-run rendering
+├── notify/                      # public notification package (formerly internal/notify)
+│   ├── notify.go                # model, rendering, config parsing, HTTP transport, redaction
+│   ├── wecom.go                 # WeCom protocol (markdown message)
+│   ├── feishu.go                # Feishu protocol (card + text fallback)
+│   └── notify_test.go           # httptest protocol tests
+├── go.mod                       # module github.com/taylor840326/message, go 1.22, zero dependencies
+├── docs/                        # English documentation (this document set)
+│   └── zh-CN/                   # Simplified Chinese mirror (same structure)
 ├── .github/workflows/
 │   ├── ci.yml                   # gofmt + vet + test -race + build
-│   └── release.yml              # tag v* → 6 平台构建 → Release
-├── Makefile                     # check / build / dist / clean（build 目标为 ./cmd/message）
-├── README.md
+│   └── release.yml              # tag v* → 6-platform build → Release
+├── Makefile                     # check / build / dist / clean (build target ./cmd/message)
+├── README.md                    # English README (default)
+├── README.zh-CN.md              # Simplified Chinese README
 └── LICENSE
 ```
 
-依赖方向严格单向：`cmd/message` → `message` → `notify`；`notify` 不 import 上层，也不 import 任何第三方包（只有标准库）。根目录没有 `main.go`，也没有 `internal/`——这两点正是「可被外部模块 import」的结构前提（需求 R9/R10）。
+Dependencies point strictly one way: `cmd/message` → `message` → `notify`; `notify` imports neither the upper layers nor any third-party package (standard library only). There is no `main.go` and no `internal/` at the repository root—these two facts are the structural prerequisite for being importable by external modules (requirements R9/R10).
 
-## 3. 数据模型
+## 3. Data model
 
 ```go
-// package message（根包，可 import）
-type Result struct {                // 一次命令执行的结果
+// package message (root package, importable)
+type Result struct {                // outcome of one command execution
 	Command  string
 	Host     string
 	Start    time.Time
@@ -74,16 +80,16 @@ type Result struct {                // 一次命令执行的结果
 func (r Result) Duration() time.Duration
 func (r Result) Succeeded() bool
 
-// package notify（公开通知包）
+// package notify (public notification package)
 type Kind string                    // "wecom" | "feishu"
 const (KindWeCom, KindFeishu)
 
-type Endpoint struct {              // 一个已配置的机器人
+type Endpoint struct {              // one configured robot
 	Kind Kind
-	Key  string                     // 机器人 key/token，或整条 webhook URL
+	Key  string                     // robot key/token, or a full webhook URL
 }
 
-type Message struct {               // 一次命令执行的完整结果
+type Message struct {               // complete result of one command execution
 	Command  string
 	Host     string
 	Start    time.Time
@@ -95,132 +101,145 @@ type Message struct {               // 一次命令执行的完整结果
 }
 ```
 
-- `Result` 与 `notify.Message` 的边界：`Result` 是「执行事实」，`Message` 是「渲染输入」；`Report(res, note)` 做一次显式转换，避免两个包互相 import；
-- `Endpoint.Key` 两种形态（裸 key / 完整 URL）由 `webhookURL()` 归一，上层无需区分；
-- `Message` 是不可变的 DTO：`Send` 只读，三种渲染方法都由它派生，保证「企业微信/飞书/dry-run 看到的是同一份事实」。
+- Boundary between `Result` and `notify.Message`: `Result` is the "execution fact", `Message` is the "rendering input"; `Report(res, note)` performs one explicit conversion so the two packages never import each other.
+- `Endpoint.Key` has two forms (bare key / full URL), normalized by `webhookURL()`, so upper layers do not need to distinguish them.
+- `Message` is an immutable DTO: `Send` only reads it, and all three rendering methods derive from it, guaranteeing that "WeCom / Feishu / dry-run all see the same facts".
 
-## 4. 关键时序
+## 4. Key sequences
 
-### 4.1 正常执行
-
-```
-shell          message               子进程              notify             webhook
-  │  message -- make -j8 │              │                  │                  │
-  ├──────────────────────►│ exec.Start   │                  │                  │
-  │                       ├─────────────►│                  │                  │
-  │      (stdio 直连，输出直接到终端)     │                  │                  │
-  │                       │  Wait()      │                  │                  │
-  │                       │◄─────────────┤ exit 0           │                  │
-  │                       ├─ ParseRobots ────────────────►  │                  │
-  │                       ├─ Send(并发) ──────────────────►│ POST ───────────►│
-  │                       │              │                  │◄──── 200 ok ─────┤
-  │◄────── exit 0 ────────┤              │                  │                  │
-```
-
-### 4.2 推送失败
+### 4.1 Normal execution
 
 ```
-message ── Send ──► 404/timeout ──► 收集错误 ──► stderr 打印 ──► 仍然 exit <子命令退出码>
+shell             message         child process       notify            webhook
+  │ message -- make -j8 │
+  ├────────────────────►│ exec.Start
+                        ├──────────────►│
+  │ (stdio inherited, output goes straight to the terminal)
+                        │ Wait()        │
+                        │◄─────────────┤ exit 0             │
+                        ├ ParseRobots ─────────────────────►│
+                        ├ Send (concurrent) ───────────────►│ POST ────────►│
+                        │               │                   │◄──── 200 ok ──┤
+  │◄─────── exit 0 ─────┤               │                   │               │
 ```
 
-推送链路对退出码**没有任何写权限**：`SendAll` 只把错误返回到下标对齐的切片里，`Main` 打印后仍然 `return res.ExitCode`。
+### 4.2 Push failure
 
-## 5. 错误模型
+```
+message ── Send ──► 404/timeout ──► collect errors ──► print to stderr ──► still exit <child exit code>
+```
 
-| 层 | 错误来源 | 处理方式 | 对用户可见性 |
+The push path has **no write access whatsoever** to the exit code: `SendAll` only returns errors in an index-aligned slice, and `Main` prints them and still does `return res.ExitCode`.
+
+## 5. Error model
+
+| Layer | Error source | Handling | User visibility |
 | --- | --- | --- | --- |
-| 参数层 | flag 解析失败 | usage + exit 2 | stderr |
-| 启动层 | 命令不存在/无权限 | exit 127 + 明确提示 | stderr |
-| 执行层 | 退出码/信号 | 折算为数字，不打印 | 消息体 + 退出码 |
-| 配置层 | `MESSAGE_ROBOT` 非法 | 打印后跳过推送，退出码不变 | stderr |
-| 传输层 | HTTP 非 200 / 业务 errcode / 超时 | 聚合并排序打印，退出码不变 | stderr |
-| 渲染层 | JSON 编码失败 | 基本不可能（纯结构体）；失败计入该渠道错误 | stderr |
+| Argument layer | flag parsing failure | usage + exit 2 | stderr |
+| Start layer | command not found / no permission | exit 127 + clear message | stderr |
+| Execution layer | exit code / signal | converted to a number, not printed | message body + exit code |
+| Configuration layer | invalid `MESSAGE_ROBOT` | print, then skip pushing; exit code unchanged | stderr |
+| Transport layer | HTTP non-200 / business errcode / timeout | aggregate, sort, and print; exit code unchanged | stderr |
+| Rendering layer | JSON encoding failure | virtually impossible (plain structs); failure is counted as an error for that channel | stderr |
 
-原则：**错误只降级，不升级**——任何一层出错都不会改变「被包装命令」的语义。
+Principle: **errors only degrade, never escalate**—an error at any layer never changes the semantics of the "wrapped command".
 
-## 6. 安全模型
+Language policy (English-first): code comments and all user-visible strings—the `usageText` help output, error messages, and the message labels—are written in English; `docs/*.md` is the canonical English documentation, and `docs/zh-CN/` is its translated mirror. The translation never becomes the source of truth, so new user-visible strings are added in English first.
 
-| 资产 | 风险 | 对策 |
+## 6. Security model
+
+| Asset | Risk | Countermeasure |
 | --- | --- | --- |
-| 机器人 token | 出现在错误日志、`-dry-run` 输出、进程参数 | token 只从环境变量读（不进 argv）；错误串统一 `redactURL`；`Endpoint.Redacted()` 输出 `企业微信:****`；`*url.Error` 被剥壳 |
-| GitHub Actions 凭证 | workflow 被滥用改写发布 | `ci.yml` 只读权限；`release.yml` 只给 `contents: write`，且仅 tag 触发 |
-| 供应链 | 依赖投毒 | 运行时零第三方依赖；CI 只使用官方 action（`actions/*`）与 `softprops/action-gh-release` |
-| 误发到错误机器人 | 裸 token 被猜成另一渠道 | 解析器拒绝无渠道前缀的 token（设计 D9） |
+| Robot token | appears in error logs, `-dry-run` output, process arguments | token is read only from environment variables (never argv); error strings always go through `redactURL`; `Endpoint.Redacted()` prints `WeCom:****`; `*url.Error` is unwrapped |
+| GitHub Actions credentials | workflows are abused to rewrite a release | `ci.yml` is read-only; `release.yml` grants only `contents: write` and is triggered only by tags |
+| Supply chain | dependency poisoning | zero third-party dependencies at runtime; CI uses only official actions (`actions/*`) and `softprops/action-gh-release` |
+| Sending to the wrong robot | a bare token is mistaken for another channel | the parser rejects tokens without a channel prefix (design D9) |
 
-## 7. 构建与发布架构
+## 7. Build and release architecture
 
 ```
-                 push main / PR                    push tag v*
-                       │                                │
-                       ▼                                ▼
-              ┌─────────────────┐              ┌─────────────────────────┐
-              │      ci.yml     │              │       release.yml       │
-              │ gofmt (失败即停) │              │ matrix: 3 OS × 2 arch   │
-              │ go vet          │              │  CGO_ENABLED=0            │
-              │ go test -race   │              │  -trimpath -ldflags -s -w │
-              │ go build        │              │  -X message.Version=…     │
-              └─────────────────┘              └────────────┬────────────┘
-                                                             │ upload-artifact
-                                                             ▼
-                                              ┌─────────────────────────┐
-                                              │ release job             │
-                                              │ download 全部 artifact   │
-                                              │ sha256sum > checksums   │
-                                              │ gh-release 创建 Release  │
-                                              └─────────────────────────┘
+        push main / PR                      push tag v*
+        │                                   │
+        ▼                                   ▼
+┌───────────────────┐           ┌───────────────────────────┐
+│ ci.yml            │           │ release.yml               │
+│ gofmt (fail fast) │           │ matrix: 3 OS × 2 arch     │
+│ go vet            │           │ CGO_ENABLED=0             │
+│ go test -race     │           │ -trimpath -ldflags -s -w  │
+│ go build          │           │ -X message.Version=…      │
+└───────────────────┘           └───────┬───────────────────┘
+                                        │ upload-artifact
+                                        ▼
+                                    ┌───────────────────────────┐
+                                    │ release job               │
+                                    │ download all artifacts    │
+                                    │ sha256sum > checksums     │
+                                    │ gh-release create Release │
+                                    └───────────────────────────┘
 ```
 
-产物命名：`message-<tag>-<os>-<arch>`；Windows 打 `.zip`，其余 `.tar.gz`；压缩包内是单个可执行文件（Windows 带 `.exe`）。
+Artifact naming: `message-<tag>-<os>-<arch>`; Windows gets `.zip`, everything else `.tar.gz`; the archive contains a single executable (with `.exe` on Windows).
 
-版本注入链路：`git tag` → `GITHUB_REF_NAME` → `-X github.com/taylor840326/message.Version=v0.1.0` → `message --version` 输出 `message v0.1.0`。本地 `make build` 时退化为 `git describe --tags --always --dirty`。变量必须导出且位于根包，`cmd/message` 与外部库才能共享同一个值。
+Version injection chain: `git tag` → `GITHUB_REF_NAME` → `-X github.com/taylor840326/message.Version=v0.1.0` → `message --version` prints `message v0.1.0`. A local `make build` degrades to `git describe --tags --always --dirty`. The variable must be exported and live in the root package so that `cmd/message` and external libraries share the same value.
 
-## 8. 扩展点
+## 8. Extension points
 
-新增一个渠道（例如钉钉/Telegram），改动面固定在五处：
+Adding a channel (for example DingTalk/Telegram) touches a fixed set of five places:
 
-1. `notify.go`：`Kind` 增加常量；
-2. `notify.go`：`normalizeKind` / `kindFromURL` / `webhookURL` / `Name` / `Send` 分支；
-3. 新增 `notify/<vendor>.go`：实现 `send<X>(ctx, Message) error`，遵循「非 200 或业务错误码非 0 即报错」的约定；
-4. `notify_test.go`：httptest 覆盖成功与错误码两条路径；
-5. README/docs：环境变量写法与协议说明。
+1. `notify.go`: add a constant to `Kind`;
+2. `notify.go`: branches in `normalizeKind` / `kindFromURL` / `webhookURL` / `Name` / `Send`;
+3. add `notify/<vendor>.go`: implement `send<X>(ctx, Message) error`, following the convention "any non-200 response or non-zero business error code is an error";
+4. `notify_test.go`: cover both the success and error-code paths with httptest;
+5. README/docs: environment-variable format and protocol description.
 
-新增消息字段：在 `Message` 加字段 → `fields()` 插入位置 → 三种渲染自动生效 → 补渲染单测。**不要**在 `wecom.go`/`feishu.go` 里各自拼字段，否则三种渲染会漂移。
+Adding a message field: add the field to `Message` → insert it at the right position in `fields()` → all three renderings pick it up automatically → add rendering unit tests. **Do not** assemble fields separately in `wecom.go`/`feishu.go`, or the three renderings will drift.
 
-新增 CLI 选项：`message.Main` 里 `fs.Bool/Duration`（`cmd/message` 只接线，不放 flag），注意保持「解析到第一个非选项参数即停止」的行为（设计 D11）。
+Adding a CLI option: `fs.Bool/Duration` in `message.Main` (`cmd/message` only wires things up and holds no flags), and keep the behavior "stop at the first non-option argument" (design D11).
 
-## 9. 验证记录
+The same English-first policy applies here: new code comments and user-visible strings are English, and the English `docs/*.md` page is updated before the `docs/zh-CN/` mirror.
 
-### 9.1 v0.1.0（发布前）
+## 9. Verification records
 
-| 检查项 | 命令 | 结果 |
+### 9.1 v0.1.0 (before release)
+
+| Check | Command | Result |
 | --- | --- | --- |
-| 格式 / 静态检查 / 单测 | `make check` | 全部通过 |
-| 六平台交叉编译 | `make dist` | 6 个压缩包 + `checksums.txt` |
-| 退出码透传 | `message -- sh -c 'exit 7'` | 退出码 `7` |
-| 版本注入 | 下载 Release 的 darwin-arm64 包后执行 `./message-v0.1.0-darwin-arm64 --version` | `message v0.1.0` |
-| CI | push main 触发的 Actions run | success |
-| Release | push tag `v0.1.0` 触发的 Actions run | success，6 个产物 + checksums |
-| 产物完整性 | `gh release download && sha256sum -c checksums.txt` | 6 个文件全部 `OK` |
+| Formatting / static checks / unit tests | `make check` | all pass |
+| Six-platform cross-compile | `make dist` | 6 archives + `checksums.txt` |
+| Exit-code passthrough | `message -- sh -c 'exit 7'` | exit code `7` |
+| Version injection | download the darwin-arm64 archive from the Release, then run `./message-v0.1.0-darwin-arm64 --version` | `message v0.1.0` |
+| CI | Actions run triggered by push to main | success |
+| Release | Actions run triggered by pushing tag `v0.1.0` | success, 6 artifacts + checksums |
+| Artifact integrity | `gh release download && sha256sum -c checksums.txt` | all 6 files `OK` |
 
-### 9.2 结构调整 → v0.2.0
+### 9.2 Structural adjustment → v0.2.0
 
-| 检查项 | 命令 | 结果 |
+| Check | Command | Result |
 | --- | --- | --- |
-| 格式 / 静态检查 / 单测 | `make check` | 3 个包全部通过 |
-| 入口路径 | `go build -o bin/message ./cmd/message && ./bin/message -version` | `message <git describe>` |
-| 行为不变 | `message -dry-run -- sh -c 'echo build-ok'` / `MESSAGE_ROBOT= message -- sh -c 'exit 7'` | 渲染逐字一致；退出码 `7` |
-| 六平台交叉编译 | `make dist` | 6 个压缩包 + `checksums.txt` |
-| 外部可引用 | 临时模块 `replace` 到本仓库，编译并调用 `Execute/Report/SendAll/notify.ParseRobots` | 编译、运行均通过 |
-| 结构约束 | `ls internal` / `ls main.go` | 均不存在；`go doc .` 列出全部导出 API |
+| Formatting / static checks / unit tests | `make check` | all 3 packages pass |
+| Entry path | `go build -o bin/message ./cmd/message && ./bin/message -version` | `message <git describe>` |
+| Behavior unchanged | `message -dry-run -- sh -c 'echo build-ok'` / `MESSAGE_ROBOT= message -- sh -c 'exit 7'` | rendering identical in structure and wording to v0.1.0 at that time (the wording switched to English in the re-cut, see 9.4); exit code `7` |
+| Six-platform cross-compile | `make dist` | 6 archives + `checksums.txt` |
+| Externally importable | temporary module `replace`d to this repository, compiled and called `Execute/Report/SendAll/notify.ParseRobots` | compiles and runs |
+| Structural constraints | `ls internal` / `ls main.go` | neither exists; `go doc .` lists every exported API |
 
-> 本节记录结构调整后的自检结果；v0.1.0 的发布记录仍以 9.1 为准，v0.2.0 的 Release 验证见 9.3。
+> This section records the self-checks after the structural adjustment; the v0.1.0 release record in 9.1 still stands, and the v0.2.0 Release verification is in 9.3.
 
-### 9.3 v0.2.0（发布后）
+### 9.3 v0.2.0 (after release)
 
-| 检查项 | 命令 / run | 结果 |
+| Check | Command / run | Result |
 | --- | --- | --- |
-| CI | push main 触发 run `49218768495` | success（cache 恢复告警为无害噪声：零依赖无 `go.sum`） |
-| Release | push tag `v0.2.0` 触发 run `49218773419` | success，6 个产物 + `checksums.txt` |
-| 产物完整性 | `gh release download v0.2.0 --repo taylor840326/message` 后 `shasum -a 256 -c checksums.txt` | 6 个文件全部 `OK` |
-| 版本注入 | `./message-v0.2.0-darwin-arm64 --version` | `message v0.2.0` |
-| 行为不变 | 发布二进制 `-dry-run`（企业微信/飞书双渠道渲染）；`-- sh -c 'exit 7'` | 渲染与 v0.1.0 一致；退出码 `7` |
+| CI | push main triggered run `49218768495` | success (cache restore warning is harmless noise: zero dependencies, no `go.sum`) |
+| Release | push tag `v0.2.0` triggered run `49218773419` | success, 6 artifacts + `checksums.txt` |
+| Artifact integrity | `gh release download v0.2.0 --repo taylor840326/message` then `shasum -a 256 -c checksums.txt` | all 6 files `OK` |
+| Version injection | `./message-v0.2.0-darwin-arm64 --version` | `message v0.2.0` |
+| Behavior unchanged | release binary `-dry-run` (dual-channel WeCom/Feishu rendering); `-- sh -c 'exit 7'` | rendering identical to v0.1.0 at that time (English since the re-cut, see 9.4); exit code `7` |
+
+### 9.4 v0.2.0 (re-cut, English-first)
+
+| Check | Command / run | Result |
+| --- | --- | --- |
+| CI | `git push` to main of the English-first change | TODO |
+| Release | re-published `v0.2.0` after deleting the previous tag/Release | TODO |
+| Asset checksums | `gh release download v0.2.0 --repo taylor840326/message && shasum -a 256 -c checksums.txt` | TODO |
+| Public output | `./message-v0.2.0-darwin-arm64 -version` / `-dry-run` / `-- sh -c 'exit 7'` | TODO |

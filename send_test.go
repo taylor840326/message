@@ -25,7 +25,7 @@ func sampleResult() Result {
 
 func TestReportMapsResult(t *testing.T) {
 	res := sampleResult()
-	msg := Report(res, "每日构建")
+	msg := Report(res, "nightly build")
 
 	if msg.Command != res.Command || msg.Host != res.Host {
 		t.Fatalf("Report lost command/host: %+v", msg)
@@ -36,7 +36,7 @@ func TestReportMapsResult(t *testing.T) {
 	if msg.Duration != res.Duration() {
 		t.Fatalf("Duration = %v, want %v", msg.Duration, res.Duration())
 	}
-	if msg.Note != "每日构建" {
+	if msg.Note != "nightly build" {
 		t.Fatalf("Note = %q", msg.Note)
 	}
 	if !strings.Contains(msg.Text(), "make -j8") {
@@ -78,16 +78,16 @@ func TestPrintDryRunCoversBothChannels(t *testing.T) {
 		{Kind: notify.KindFeishu, Key: "tok"},
 	}
 	var out bytes.Buffer
-	PrintDryRun(&out, endpoints, Report(sampleResult(), "每日构建"))
+	PrintDryRun(&out, endpoints, Report(sampleResult(), "nightly build"))
 
 	got := out.String()
 	for _, want := range []string{
 		"dry-run",
-		"===== 企业微信 纯文本 =====",
-		"----- 企业微信 markdown -----",
-		"===== 飞书 纯文本 =====",
-		"----- 飞书 markdown -----",
-		"特殊说明：每日构建",
+		"===== WeCom plain text =====",
+		"----- WeCom markdown -----",
+		"===== Feishu plain text =====",
+		"----- Feishu markdown -----",
+		"Note: nightly build",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("dry-run output is missing %q:\n%s", want, got)

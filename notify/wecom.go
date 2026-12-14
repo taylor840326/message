@@ -26,7 +26,7 @@ func (e Endpoint) sendWeCom(ctx context.Context, m Message) error {
 
 	body, err := json.Marshal(p)
 	if err != nil {
-		return fmt.Errorf("编码企业微信消息失败: %w", err)
+		return fmt.Errorf("encoding the WeCom payload failed: %w", err)
 	}
 
 	status, respBody, err := postJSON(ctx, e.webhookURL(), body)
@@ -41,7 +41,7 @@ func (e Endpoint) sendWeCom(ctx context.Context, m Message) error {
 		if msg == "" {
 			msg = strings.TrimSpace(string(respBody))
 		}
-		return fmt.Errorf("企业微信返回失败: http=%d errcode=%d errmsg=%s", status, r.ErrCode, limit(msg, 300))
+		return fmt.Errorf("WeCom returned an error: http=%d errcode=%d errmsg=%s", status, r.ErrCode, limit(msg, 300))
 	}
 	return nil
 }

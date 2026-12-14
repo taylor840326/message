@@ -47,7 +47,7 @@ func TestHelp(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
-	if !strings.Contains(stderr, "用法:") {
+	if !strings.Contains(stderr, "Usage:") {
 		t.Fatalf("usage text missing from stderr:\n%s", stderr)
 	}
 }
@@ -57,7 +57,7 @@ func TestNoCommand(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("exit code = %d, want 2", code)
 	}
-	if !strings.Contains(stderr, "用法:") {
+	if !strings.Contains(stderr, "Usage:") {
 		t.Fatalf("usage text missing from stderr:\n%s", stderr)
 	}
 }
@@ -76,7 +76,7 @@ func TestExitCodePassthrough(t *testing.T) {
 	if code != 7 {
 		t.Fatalf("exit code = %d, want 7", code)
 	}
-	if !strings.Contains(stderr, "未设置 MESSAGE_ROBOT") {
+	if !strings.Contains(stderr, "MESSAGE_ROBOT is not set") {
 		t.Fatalf("expected the no-robot hint on stderr:\n%s", stderr)
 	}
 }
@@ -98,7 +98,7 @@ func TestArgsAfterDoubleDashBelongToChild(t *testing.T) {
 func TestDryRunRendersBothChannels(t *testing.T) {
 	sh := requireSh(t)
 	t.Setenv("MESSAGE_ROBOT", "wecom:demo,feishu:tok")
-	t.Setenv("MESSAGE_BODY", "每日构建")
+	t.Setenv("MESSAGE_BODY", "nightly build")
 
 	code, stdout, stderr := runCLI(t, []string{"-dry-run", "--", sh, "-c", "echo hi"})
 	if code != 0 {
@@ -108,10 +108,10 @@ func TestDryRunRendersBothChannels(t *testing.T) {
 		t.Fatalf("child stdout = %q, want %q", stdout, "hi\n")
 	}
 	for _, want := range []string{
-		"===== 企业微信 纯文本 =====",
-		"===== 飞书 纯文本 =====",
-		"特殊说明：每日构建",
-		"命令：",
+		"===== WeCom plain text =====",
+		"===== Feishu plain text =====",
+		"Note: nightly build",
+		"Command:",
 	} {
 		if !strings.Contains(stderr, want) {
 			t.Errorf("dry-run output is missing %q:\n%s", want, stderr)

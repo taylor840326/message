@@ -1,129 +1,133 @@
 # message
 
-`message` 是一个用 Go 写的小工具：像 `time(1)` 一样把它放在命令前面，命令结束后把执行结果推送到**企业微信**和/或**飞书**群机器人。
+English | [简体中文](README.zh-CN.md)
+
+`message` is a small Go tool: put it in front of a command like `time(1)`, and when the command finishes it pushes the result to **WeCom** and/or **Feishu** group robots.
 
 ```console
 $ MESSAGE_ROBOT=wecom:<key>,feishu:<token> message -- make -j8
 ```
 
-命令的输出会原样透传到终端（stdout/stderr 不截获），`message` 自身的退出码与被执行命令完全一致，因此可以直接放进脚本、CI、crontab 里，不影响原有判断逻辑。
+The command's output passes straight through to the terminal (stdout/stderr are not captured), and `message`'s exit code is exactly the wrapped command's, so it drops into scripts, CI and crontab without changing existing logic.
 
-## 特性
+## Features
 
-- 命令执行完毕后推送：命令及参数、开始时间、完成时间、耗时、退出码、主机名、特殊说明
-- 企业微信（markdown 消息 + 红色/绿色标题）与飞书（交互式卡片，卡片被禁用时自动回退纯文本）
-- 运行时**零第三方依赖**，单个静态二进制
-- 多平台交叉编译：Linux / macOS / Windows × amd64 / arm64（GitHub Actions 打 tag 自动发布）
-- 推送失败只打印到 stderr，不改变命令本身的退出码
-- 可作为 Go 库引用（`message.Execute` / `Report` / `SendAll` / `notify.ParseRobots`），也可只取其中一段
+- Pushes once the command finishes: command line, start/finish time, duration, exit code, host name, extra note
+- WeCom (markdown message with a red/green header) and Feishu (interactive card, automatically falling back to plain text when cards are disabled)
+- **Zero third-party dependencies** at runtime, a single static binary
+- Cross-compiled for Linux / macOS / Windows × amd64 / arm64 (a tag triggers GitHub Actions to build the release)
+- A failed delivery only prints to stderr and never changes the command's exit code
+- The layer is importable as a Go library (`message.Execute` / `Report` / `SendAll` / `notify.ParseRobots`), or piece by piece
 
-## 文档
+## Documentation
 
-- [docs/README.md](docs/README.md) — 文档索引
-- [需求](docs/01-requirements.md)：背景、需求拆解、范围边界、验收标准
-- [实现方案](docs/02-design.md)：执行流程、关键设计取舍、渲染与协议、退出码、边界情况
-- [架构](docs/03-architecture.md)：组件与分层、数据模型、时序、错误与安全模型、发布流程、扩展点
+- [docs/README.md](docs/README.md) — documentation index
+- [Requirements](docs/01-requirements.md): background, requirement breakdown, scope, acceptance criteria
+- [Design](docs/02-design.md): execution flow, key trade-offs, rendering and protocols, exit codes, edge cases
+- [Architecture](docs/03-architecture.md): components and layers, data model, sequences, error and security model, release process, extension points
 
-## 安装
+The English documents are the primary text; a Simplified Chinese mirror lives in [`docs/zh-CN/`](docs/zh-CN/README.md).
 
-### 下载二进制
+## Install
 
-从 [Releases](https://github.com/taylor840326/message/releases) 下载对应平台压缩包，解压后放到 `PATH` 里：
+### Download a binary
+
+Download the archive for your platform from [Releases](https://github.com/taylor840326/message/releases), extract it and put the binary on your `PATH`:
 
 ```console
 $ tar -xzf message-v0.2.0-linux-amd64.tar.gz
 $ sudo install -m 0755 message-v0.2.0-linux-amd64 /usr/local/bin/message
 ```
 
-### 从源码安装
+### From source
 
 ```console
 $ go install github.com/taylor840326/message/cmd/message@latest
 ```
 
-## 用法
+## Usage
 
 ```console
-message [选项] -- <命令> [参数...]
-message [选项] <命令> [参数...]
+message [options] -- <command> [args...]
+message [options] <command> [args...]
 ```
 
-`message` 会解析自己的选项，遇到第一个非选项参数（或 `--`）后，剩下的全部原样交给子进程。因此子命令自己的参数即使和 `message` 的选项同名也不会被误吃：
+`message` parses its own options, and everything after the first non-option argument (or after `--`) is handed to the child process unchanged. Flags that share a name with `message`'s own options are therefore never swallowed:
 
 ```console
-$ message -- ls --version   # --version 属于 ls
+$ message -- ls --version   # --version belongs to ls
 ```
 
-选项：
+Options:
 
-| 选项 | 说明 |
+| Option | Description |
 | --- | --- |
-| `-dry-run` | 只把将要发送的内容打印出来，不真正发送 |
-| `-quiet` | 不打印推送成功信息 |
-| `-timeout 10s` | 单次推送的超时时间 |
-| `-version` | 打印版本号 |
+| `-dry-run` | Print the payloads instead of sending them |
+| `-quiet` | Do not print successful deliveries |
+| `-timeout 10s` | Timeout for each delivery |
+| `-version` | Print the version and exit |
 
-### 环境变量
+### Environment variables
 
-| 变量 | 说明 |
+| Variable | Description |
 | --- | --- |
-| `MESSAGE_ROBOT` | **必填**。机器人凭证，见下方格式；未设置时只执行命令、不推送 |
-| `MESSAGE_BODY` | 特殊说明，会出现在消息最后一行；未设置时该行留空 |
+| `MESSAGE_ROBOT` | **Required.** Robot credentials, formats below. When unset the command still runs, nothing is pushed |
+| `MESSAGE_BODY` | Extra note, rendered on the last line; left empty when unset |
 
-`MESSAGE_ROBOT` 支持以下写法，多个渠道用逗号分隔，会并发推送：
+`MESSAGE_ROBOT` accepts the following shapes; multiple channels are separated by commas and delivered concurrently:
 
 ```console
-# 1) 渠道:token（推荐）
-MESSAGE_ROBOT=wecom:<企业微信key>,feishu:<飞书token>
+# 1) channel:token (recommended)
+MESSAGE_ROBOT=wecom:<wecom-key>,feishu:<feishu-token>
 
-# 2) 等号形式，用分号分隔
+# 2) key=value pairs separated by semicolons
 MESSAGE_ROBOT="wecom=<key>;feishu=<token>"
 
 # 3) JSON
 MESSAGE_ROBOT='{"wecom":"<key>","feishu":"<token>"}'
 
-# 4) 直接给完整 webhook 地址（适合网关/代理转发）
+# 4) a full webhook URL (useful behind a gateway or proxy)
 MESSAGE_ROBOT="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>"
 MESSAGE_ROBOT="https://open.feishu.cn/open-apis/bot/v2/hook/<token>"
 ```
 
-渠道前缀支持 `wecom` / `wx` / `qywx` / `企业微信` 与 `feishu` / `lark` / `fs` / `飞书`。不带前缀的裸 token 无法判断渠道，会直接报错。
+Channel prefixes accept `wecom` / `wx` / `qywx` / `企业微信` and `feishu` / `lark` / `fs` / `飞书`. A bare token without a prefix is rejected on purpose: guessing the vendor could deliver to the wrong robot.
 
-### 推送效果
+### Rendered notification
 
 ```
-✅ 命令执行完成
-命令：`make -j8`
-开始：2026-12-14 12:00:00 +0800
-完成：2026-12-14 12:03:20 +0800
-耗时：3m20s
-退出码：0
-主机：builder-01
-特殊说明：每日构建
+✅ Command completed
+Command: `make -j8`
+Started: 2026-12-14 12:00:00 +0800
+Finished: 2026-12-14 12:03:20 +0800
+Duration: 3m20s
+Exit code: 0
+Host: builder-01
+Note: nightly build
 ```
 
-命令失败时标题变成 `❌ 命令执行失败（退出码 N）`，飞书卡片标题变红；命令被杀掉时是 `⚠️ 命令被中断（signal: killed）`。
+When the command fails the title becomes `❌ Command failed (exit code N)` and the Feishu card header turns red; when the command is killed by a signal the title is `⚠️ Command interrupted (signal: killed)`.
 
-### 退出码
+### Exit codes
 
-| 场景 | 退出码 |
+| Situation | Exit code |
 | --- | --- |
-| 命令执行成功 | `0` |
-| 命令执行失败 | 命令本身的退出码 |
-| 命令被信号中断 | `128 + 信号值`（如 SIGKILL → `137`） |
-| 命令无法启动（不存在、无权限） | `127` |
-| `message` 参数错误 | `2` |
-| 推送失败 | 不改变退出码，只在 stderr 提示 |
+| Command succeeded | `0` |
+| Command failed | The command's own exit code |
+| Command killed by a signal | `128 + signal` (SIGKILL → `137`) |
+| Command cannot start (missing, not executable) | `127` |
+| `message` usage error | `2` |
+| Delivery failed | Unchanged; only a stderr line |
 
-### 先预览，再发送
+### Preview before sending
 
 ```console
-$ MESSAGE_ROBOT=wecom:demo MESSAGE_BODY="每日构建" message -dry-run -- sh -c 'echo hi; sleep 1'
+$ MESSAGE_ROBOT=wecom:demo MESSAGE_BODY="nightly build" message -dry-run -- sh -c 'echo hi; sleep 1'
 ```
 
-## 作为库使用
+## Using it as a library
 
-仓库是普通 Go module，根包 `message` 与 `notify` 都可以直接 import（不经过 `internal/`）：
+The repository is a plain Go module; both the root package `message` and `notify` are importable (nothing lives under `internal/`):
 
 ```go
 import (
@@ -141,8 +145,8 @@ func main() {
         log.Fatal(err)
     }
 
-    // 一行：跑命令 + 推送
-    res, errs := message.Notify([]string{"make", "-j8"}, endpoints, "每日构建", 10*time.Second)
+    // One call: run the command and push the result.
+    res, errs := message.Notify([]string{"make", "-j8"}, endpoints, "nightly build", 10*time.Second)
     for _, err := range errs {
         log.Println("push failed:", err)
     }
@@ -150,41 +154,45 @@ func main() {
 }
 ```
 
-各层也可以单独取用：
+Each layer is also usable on its own:
 
-| API | 用途 |
+| API | Purpose |
 | --- | --- |
-| `message.Execute(argv)` / `ExecuteWith(...)` | 只执行并计时，返回 `Result`（退出码、信号、起止时间） |
-| `message.Report(res, note)` | 把 `Result` 转成 `notify.Message` |
-| `message.SendAll(endpoints, msg, timeout)` | 并发推送到任意数量渠道，错误按下标对齐 |
-| `message.JoinCommand(argv)` | 还原可直接粘贴重跑的命令行 |
-| `message.Main(args, stdin, stdout, stderr)` | 完整 CLI 行为，返回退出码 |
+| `message.Execute(argv)` / `ExecuteWith(...)` | Run and measure only; returns a `Result` (exit code, signal, start/end) |
+| `message.Report(res, note)` | Convert a `Result` into a `notify.Message` |
+| `message.SendAll(endpoints, msg, timeout)` | Deliver concurrently to any number of channels; errors are index-aligned |
+| `message.JoinCommand(argv)` | Rebuild a copy-pasteable command line |
+| `message.Main(args, stdin, stdout, stderr)` | The full CLI behaviour, returning the exit code |
 
-`notify` 包提供 `ParseRobots`、`Message.Text/Markdown/CardBody`、`Endpoint.Send`，实现见 [docs/02-design.md](docs/02-design.md) §11。
+The `notify` package exposes `ParseRobots`, `Message.Text/Markdown/CardBody` and `Endpoint.Send`; see [docs/02-design.md](docs/02-design.md) §11.
 
-## 企业微信 / 飞书机器人怎么建
+## Creating the robots
 
-- 企业微信：群聊 → 右上角 `...` → 群机器人 → 添加 → 复制 Webhook 里的 `key`。
-- 飞书：群设置 → 群机器人 → 添加自定义机器人 → 复制 Webhook 地址里最后一段（去掉 `https://open.feishu.cn/open-apis/bot/v2/hook/`）。若机器人开了「签名校验」，本工具不负责签名，请在机器人设置里关闭，或改用免签名的自定义机器人。
+- WeCom: group chat → `...` in the top-right corner → Group Robot → Add → copy the `key` from the webhook URL.
+- Feishu: group settings → Bots → Add Custom Bot → copy the last segment of the webhook URL (everything after `https://open.feishu.cn/open-apis/bot/v2/hook/`). If the bot enables signature verification, note that this tool does not sign requests: disable the signature in the bot settings, or use a custom bot that does not require it.
 
-## 本地开发
+## Local development
 
 ```console
 $ make check   # gofmt + go vet + go test
-$ make build   # 产出 bin/message（构建目标 ./cmd/message）
-$ make dist    # 交叉编译 6 个平台到 dist/
+$ make build   # builds bin/message (target ./cmd/message)
+$ make dist    # cross-compiles the six platforms into dist/
 ```
 
-## 发布
+## Release
 
-打 tag 即触发 GitHub Actions 编译并创建 Release：
+Pushing a tag triggers GitHub Actions to build and create the Release:
 
 ```console
 $ git tag v0.2.0
 $ git push origin v0.2.0
 ```
 
-产物：`message-v0.2.0-{linux,darwin,windows}-{amd64,arm64}`（Windows 为 `.zip`，其余为 `.tar.gz`），附 `checksums.txt`。
+Artifacts: `message-v0.2.0-{linux,darwin,windows}-{amd64,arm64}` (`.tar.gz` except Windows `.zip`) plus `checksums.txt`.
+
+## Language
+
+English is the default for the README, the CLI output, log lines, code comments and commit messages. The Chinese translation lives in [README.zh-CN.md](README.zh-CN.md), and the Chinese documentation mirror in [`docs/zh-CN/`](docs/zh-CN/README.md). GitHub renders Markdown statically, so a JavaScript redirect cannot detect the browser language; the language bar at the top of the file is the switch that always works.
 
 ## License
 

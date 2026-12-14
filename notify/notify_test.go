@@ -20,7 +20,7 @@ func sampleMessage() Message {
 		End:      start.Add(3*time.Minute + 20*time.Second),
 		Duration: 3*time.Minute + 20*time.Second,
 		ExitCode: 0,
-		Note:     "每日构建",
+		Note:     "nightly build",
 	}
 }
 
@@ -57,7 +57,7 @@ func TestParseRobots(t *testing.T) {
 	})
 
 	t.Run("aliases", func(t *testing.T) {
-		eps, err := ParseRobots("企业微信:abc,lark:tok")
+		eps, err := ParseRobots("wecom:abc,lark:tok")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -120,7 +120,7 @@ func TestRenderContainsAllFields(t *testing.T) {
 		"card":     m.CardBody(),
 		"text":     m.Text(),
 	} {
-		for _, want := range []string{"make -j8", "2026-12-14 12:00:00 +0800", "2026-12-14 12:03:20 +0800", "3m20s", "每日构建", "builder-01"} {
+		for _, want := range []string{"make -j8", "2026-12-14 12:00:00 +0800", "2026-12-14 12:03:20 +0800", "3m20s", "nightly build", "builder-01"} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s is missing %q:\n%s", name, want, text)
 			}
@@ -131,7 +131,7 @@ func TestRenderContainsAllFields(t *testing.T) {
 func TestRenderEmptyNote(t *testing.T) {
 	m := sampleMessage()
 	m.Note = ""
-	if !strings.HasSuffix(m.Text(), "特殊说明：") {
+	if !strings.HasSuffix(m.Text(), "Note: ") {
 		t.Fatalf("empty note should still be rendered as an empty trailing line:\n%s", m.Text())
 	}
 }
@@ -139,7 +139,7 @@ func TestRenderEmptyNote(t *testing.T) {
 func TestRenderFailedCommand(t *testing.T) {
 	m := sampleMessage()
 	m.ExitCode = 2
-	if !strings.Contains(m.Markdown(), "命令执行失败") {
+	if !strings.Contains(m.Markdown(), "Command failed") {
 		t.Fatalf("failure headline missing:\n%s", m.Markdown())
 	}
 	if got := m.feishuCard()["header"].(map[string]any)["template"]; got != "red" {
@@ -172,7 +172,7 @@ func TestSendWeCom(t *testing.T) {
 	if p.MsgType != "markdown" {
 		t.Fatalf("unexpected msgtype %q", p.MsgType)
 	}
-	if !strings.Contains(p.Markdown.Content, "make -j8") || !strings.Contains(p.Markdown.Content, "每日构建") {
+	if !strings.Contains(p.Markdown.Content, "make -j8") || !strings.Contains(p.Markdown.Content, "nightly build") {
 		t.Fatalf("unexpected content:\n%s", p.Markdown.Content)
 	}
 }
@@ -247,7 +247,7 @@ func TestSendFeishuCard(t *testing.T) {
 	if p.MsgType != "interactive" || p.Card.Header.Template != "green" {
 		t.Fatalf("unexpected payload: %s", body)
 	}
-	if !strings.Contains(p.Card.Header.Title.Content, "命令执行完成") {
+	if !strings.Contains(p.Card.Header.Title.Content, "Command completed") {
 		t.Fatalf("unexpected title: %q", p.Card.Header.Title.Content)
 	}
 }

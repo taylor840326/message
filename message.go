@@ -1,5 +1,5 @@
-// Package message runs a command and reports its outcome to WeCom (企业微信)
-// and/or Feishu (飞书) group robots once the command finishes.
+// Package message runs a command and reports its outcome to WeCom and/or
+// Feishu group robots once the command finishes.
 //
 // It is meant to be used exactly like time(1):
 //
@@ -9,7 +9,7 @@
 // behaviour:
 //
 //	res := message.Execute([]string{"make", "-j8"})   // run and measure only
-//	msg := message.Report(res, "每日构建")             // build the payload
+//	msg := message.Report(res, "nightly build")        // build the payload
 //	eps, _ := notify.ParseRobots("wecom:abc")        // any number of robots
 //	errs := message.SendAll(eps, msg, 10*time.Second) // deliver concurrently
 //
@@ -37,31 +37,32 @@ import (
 // and local builds fall back to "dev".
 var Version = "dev"
 
-const usageText = `message - 执行命令并在结束后推送通知到企业微信 / 飞书
+const usageText = `message - run a command and push the result to WeCom / Feishu when it finishes
 
-用法:
-  message [选项] -- <命令> [参数...]
-  message [选项] <命令> [参数...]
+Usage:
+  message [options] -- <command> [args...]
+  message [options] <command> [args...]
 
-选项:
-  -dry-run        只打印将要发送的内容，不实际发送
-  -quiet          不打印推送结果
-  -timeout 10s    单次推送的超时时间
-  -version        打印版本并退出
+Options:
+  -dry-run        print what would be sent, without sending it
+  -quiet          do not print delivery results
+  -timeout 10s    timeout for each delivery
+  -version        print the version and exit
 
-环境变量:
-  MESSAGE_ROBOT   机器人凭证（必填），支持以下写法:
+Environment:
+  MESSAGE_ROBOT   robot credentials (required); any of:
                     wecom:<key>,feishu:<token>
                     wecom=<key>;feishu=<token>
                     {"wecom":"<key>","feishu":"<token>"}
                     https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>
-  MESSAGE_BODY    特殊说明，未设置时该行留空
+  MESSAGE_BODY    extra note; the line is left empty when unset
 
-示例:
+Examples:
   MESSAGE_ROBOT=wecom:abc,feishu:def message -- make -j8
-  MESSAGE_BODY="每日构建" MESSAGE_ROBOT=... message -- ./deploy.sh prod
+  MESSAGE_BODY="nightly build" MESSAGE_ROBOT=... message -- ./deploy.sh prod
 
-退出码与被执行的命令一致；通知发送失败只打印到 stderr，不改变退出码。
+The exit code is the wrapped command's; a failed notification only prints to
+stderr and never changes the exit code.
 `
 
 // Main implements the message command line: it parses args, runs the wrapped
@@ -78,10 +79,10 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.Usage = func() { fmt.Fprint(stderr, usageText) }
 
 	var (
-		showVersion = fs.Bool("version", false, "打印版本并退出")
-		dryRun      = fs.Bool("dry-run", false, "只打印将要发送的内容，不实际发送")
-		quiet       = fs.Bool("quiet", false, "不打印推送结果")
-		timeout     = fs.Duration("timeout", 10*time.Second, "单次推送的超时时间")
+		showVersion = fs.Bool("version", false, "print the version and exit")
+		dryRun      = fs.Bool("dry-run", false, "print what would be sent, without sending it")
+		quiet       = fs.Bool("quiet", false, "do not print delivery results")
+		timeout     = fs.Duration("timeout", 10*time.Second, "timeout for each delivery")
 	)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -105,11 +106,11 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	endpoints, err := notify.ParseRobots(os.Getenv("MESSAGE_ROBOT"))
 	if err != nil {
-		fmt.Fprintf(stderr, "message: MESSAGE_ROBOT 解析失败，跳过推送: %v\n", err)
+		fmt.Fprintf(stderr, "message: failed to parse MESSAGE_ROBOT, skipping notifications: %v\n", err)
 		return res.ExitCode
 	}
 	if len(endpoints) == 0 {
-		fmt.Fprintln(stderr, "message: 未设置 MESSAGE_ROBOT，跳过推送")
+		fmt.Fprintln(stderr, "message: MESSAGE_ROBOT is not set, skipping notifications")
 		return res.ExitCode
 	}
 	if *dryRun {
@@ -125,12 +126,12 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			continue
 		}
 		if !*quiet {
-			fmt.Fprintf(stderr, "message: 已推送 %s\n", ep.Name())
+			fmt.Fprintf(stderr, "message: delivered to %s\n", ep.Name())
 		}
 	}
 	sort.Strings(failures)
 	for _, f := range failures {
-		fmt.Fprintf(stderr, "message: 推送失败 %s\n", f)
+		fmt.Fprintf(stderr, "message: delivery failed %s\n", f)
 	}
 	return res.ExitCode
 }

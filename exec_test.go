@@ -53,7 +53,7 @@ func TestExecuteStartFailure(t *testing.T) {
 	if res.ExitCode != 127 {
 		t.Fatalf("ExitCode = %d, want 127", res.ExitCode)
 	}
-	if !strings.Contains(stderr.String(), "无法启动") {
+	if !strings.Contains(stderr.String(), "cannot start") {
 		t.Fatalf("missing start failure hint on stderr: %q", stderr.String())
 	}
 }
@@ -65,7 +65,7 @@ func TestExecuteNoCommand(t *testing.T) {
 	if res.ExitCode != 127 {
 		t.Fatalf("ExitCode = %d, want 127", res.ExitCode)
 	}
-	if !strings.Contains(stderr.String(), "未指定命令") {
+	if !strings.Contains(stderr.String(), "no command specified") {
 		t.Fatalf("missing hint on stderr: %q", stderr.String())
 	}
 }

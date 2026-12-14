@@ -54,7 +54,7 @@ func ExecuteWith(argv []string, stdin io.Reader, stdout, stderr io.Writer) Resul
 
 	now := time.Now()
 	if len(argv) == 0 {
-		fmt.Fprintln(stderr, "message: 未指定命令")
+		fmt.Fprintln(stderr, "message: no command specified")
 		return Result{Start: now, End: now, ExitCode: 127}
 	}
 
@@ -68,7 +68,7 @@ func ExecuteWith(argv []string, stdin io.Reader, stdout, stderr io.Writer) Resul
 	res.Start = time.Now()
 	if err := cmd.Start(); err != nil {
 		res.End = time.Now()
-		fmt.Fprintf(stderr, "message: 无法启动 %q: %v\n", argv[0], err)
+		fmt.Fprintf(stderr, "message: cannot start %q: %v\n", argv[0], err)
 		res.ExitCode = 127
 		return res
 	}

@@ -25,7 +25,7 @@ fmt:
 	@gofmt -l -w . | tee /dev/stderr
 
 check:
-	@out=$$(gofmt -l .); if [ -n "$$out" ]; then echo "需要 gofmt: $$out"; exit 1; fi
+	@out=$$(gofmt -l .); if [ -n "$$out" ]; then echo "gofmt needed: $$out"; exit 1; fi
 	go vet ./...
 	go test ./... -count=1
 

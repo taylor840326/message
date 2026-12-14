@@ -1,33 +1,35 @@
-# message 文档
+English | [简体中文](zh-CN/README.md)
 
-`message` 是一个模仿 `time(1)` 的命令包装器：命令执行结束后，把「命令及参数、开始时间、完成时间、特殊说明」推送到企业微信群机器人和 / 或飞书群机器人。
+# message documentation
 
-| 文档 | 内容 | 适合谁 |
+`message` is a command wrapper modeled after `time(1)`: after the command finishes, it pushes the command and its arguments, the start time, the finish time, and a note to a WeCom group robot and/or a Feishu group robot.
+
+| Document | Contents | Who it is for |
 | --- | --- | --- |
-| [01-requirements.md](01-requirements.md) | 背景、需求逐条拆解、范围边界、非目标、验收标准 | 想知道「要做什么、不做什么」 |
-| [02-design.md](02-design.md) | 总体流程、关键技术决策与取舍、消息渲染、退出码、边界处理 | 想知道「为什么这么实现」 |
-| [03-architecture.md](03-architecture.md) | 组件划分、包依赖、数据模型、时序、错误与安全模型、构建发布、扩展点 | 想改代码或接入新渠道 |
+| [01-requirements.md](01-requirements.md) | Background, requirement-by-requirement breakdown, scope boundaries, non-goals, acceptance criteria | Anyone asking "what should be built, and what should not" |
+| [02-design.md](02-design.md) | Overall flow, key technical decisions and trade-offs, message rendering, exit codes, edge cases | Anyone asking "why it is implemented this way" |
+| [03-architecture.md](03-architecture.md) | Component split, package dependencies, data model, sequences, error and security models, build and release, extension points | Anyone changing the code or adding a new channel |
 
-## 一页速览
+## One-page overview
 
 ```console
 $ export MESSAGE_ROBOT="wecom:<key>,feishu:<token>"
-$ export MESSAGE_BODY="每日构建"          # 可省略，省略时该行留空
+$ export MESSAGE_BODY="daily build"          # optional; when omitted the line stays empty
 $ message -- make -j8
 ```
 
 ```
-✅ 命令执行完成
-命令：`make -j8`
-开始：2026-12-14 12:00:00 +0800
-完成：2026-12-14 12:03:20 +0800
-耗时：3m20s
-退出码：0
-主机：builder-01
-特殊说明：每日构建
+✅ Command completed
+Command: `make -j8`
+Started: 2026-12-14 12:00:00 +0800
+Finished: 2026-12-14 12:03:20 +0800
+Duration: 3m20s
+Exit code: 0
+Host: builder-01
+Note: daily build
 ```
 
-- 命令的 stdout/stderr 原样透传到终端，`message` 退出码与被包装命令一致
-- 推送失败只写 stderr，不改变退出码
-- 运行时零第三方依赖，单二进制；打 `v*` tag 自动发布 6 个平台产物
-- 结构为 `cmd/message` + 根包 `message` + 公开 `notify`，可作为 Go 库引用（见 README「作为库使用」）
+- The command's stdout/stderr pass through to the terminal unchanged, and `message` exits with the same code as the wrapped command
+- A failed push is written only to stderr and never changes the exit code
+- Zero third-party dependencies at runtime, a single binary; pushing a `v*` tag automatically publishes artifacts for 6 platforms
+- The layout is `cmd/message` + the root package `message` + the public `notify` package, and it can be imported as a Go library (see README "Using as a library")

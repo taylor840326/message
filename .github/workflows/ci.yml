@@ -28,7 +28,7 @@ jobs:
           set -euo pipefail
           out="$(gofmt -l .)"
           if [ -n "$out" ]; then
-            echo "以下文件需要 gofmt："
+            echo "gofmt needed for these files:"
             echo "$out"
             exit 1
           fi

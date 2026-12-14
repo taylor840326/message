@@ -1,5 +1,5 @@
-// Command message runs a command and reports the outcome to WeCom (企业微信)
-// and/or Feishu (飞书) group robots once the command finishes.
+// Command message runs a command and reports the outcome to WeCom and/or
+// Feishu group robots once the command finishes.
 //
 // The implementation lives in the importable package
 // github.com/taylor840326/message; this file only wires the process up to it so

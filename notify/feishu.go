@@ -61,7 +61,7 @@ func (e Endpoint) sendFeishu(ctx context.Context, m Message) error {
 		"card":     m.feishuCard(),
 	})
 	if err != nil {
-		return fmt.Errorf("编码飞书卡片消息失败: %w", err)
+		return fmt.Errorf("encoding the Feishu card payload failed: %w", err)
 	}
 
 	status, respBody, err := postJSON(ctx, e.webhookURL(), cardBody)
@@ -80,14 +80,14 @@ func (e Endpoint) sendFeishu(ctx context.Context, m Message) error {
 		"content":  map[string]string{"text": m.Text()},
 	})
 	if merr != nil {
-		return fmt.Errorf("编码飞书文本消息失败: %w", merr)
+		return fmt.Errorf("encoding the Feishu text payload failed: %w", merr)
 	}
 	status, respBody, err = postJSON(ctx, e.webhookURL(), textBody)
 	if err != nil {
 		return err
 	}
 	if err := checkFeishu(status, respBody); err != nil {
-		return fmt.Errorf("飞书卡片与文本消息均发送失败（卡片: %v；文本: %v）", cardErr, err)
+		return fmt.Errorf("both the Feishu card and text messages failed (card: %v; text: %v)", cardErr, err)
 	}
 	return nil
 }
@@ -96,7 +96,7 @@ func checkFeishu(status int, respBody []byte) error {
 	var r feishuResponse
 	_ = json.Unmarshal(respBody, &r)
 	if status != 200 || !r.ok() {
-		return fmt.Errorf("飞书返回失败: http=%d %s", status, r.describe())
+		return fmt.Errorf("Feishu returned an error: http=%d %s", status, r.describe())
 	}
 	return nil
 }

@@ -1,5 +1,5 @@
 // Package notify renders command-completion notifications and delivers them to
-// WeCom (企业微信) and Feishu (飞书) group robots.
+// WeCom and Feishu group robots.
 package notify
 
 import (
@@ -20,9 +20,9 @@ import (
 type Kind string
 
 const (
-	// KindWeCom is a WeCom (企业微信) group robot.
+	// KindWeCom is a WeCom group robot.
 	KindWeCom Kind = "wecom"
-	// KindFeishu is a Feishu (飞书) group robot.
+	// KindFeishu is a Feishu group robot.
 	KindFeishu Kind = "feishu"
 )
 
@@ -45,11 +45,11 @@ func (m Message) Succeeded() bool { return m.ExitCode == 0 }
 func (m Message) Title() string {
 	switch {
 	case m.Succeeded():
-		return "✅ 命令执行完成"
+		return "✅ Command completed"
 	case m.Signal != "":
-		return "⚠️ 命令被中断（" + m.Signal + "）"
+		return "⚠️ Command interrupted (signal: " + m.Signal + ")"
 	default:
-		return fmt.Sprintf("❌ 命令执行失败（退出码 %d）", m.ExitCode)
+		return fmt.Sprintf("❌ Command failed (exit code %d)", m.ExitCode)
 	}
 }
 
@@ -57,9 +57,9 @@ func (m Message) Title() string {
 func (e Endpoint) Name() string {
 	switch e.Kind {
 	case KindWeCom:
-		return "企业微信"
+		return "WeCom"
 	case KindFeishu:
-		return "飞书"
+		return "Feishu"
 	}
 	return string(e.Kind)
 }
@@ -67,9 +67,9 @@ func (e Endpoint) Name() string {
 func (e Endpoint) kindName() string {
 	switch e.Kind {
 	case KindWeCom:
-		return "企业微信"
+		return "WeCom"
 	case KindFeishu:
-		return "飞书"
+		return "Feishu"
 	}
 	return string(e.Kind)
 }
@@ -110,7 +110,7 @@ func (e Endpoint) Send(ctx context.Context, m Message) error {
 	case KindFeishu:
 		return e.sendFeishu(ctx, m)
 	}
-	return fmt.Errorf("未知的机器人类型 %q", e.Kind)
+	return fmt.Errorf("unknown robot kind %q", e.Kind)
 }
 
 const timeLayout = "2006-01-02 15:04:05 -0700"
@@ -155,16 +155,16 @@ type field struct {
 
 func (m Message) fields() []field {
 	fs := []field{
-		{"命令", codeSafe(m.Command)},
-		{"开始", formatTime(m.Start)},
-		{"完成", formatTime(m.End)},
-		{"耗时", formatDuration(m.Duration)},
-		{"退出码", fmt.Sprintf("%d", m.ExitCode)},
+		{"Command", codeSafe(m.Command)},
+		{"Started", formatTime(m.Start)},
+		{"Finished", formatTime(m.End)},
+		{"Duration", formatDuration(m.Duration)},
+		{"Exit code", fmt.Sprintf("%d", m.ExitCode)},
 	}
 	if m.Host != "" {
-		fs = append(fs, field{"主机", limit(m.Host, 200)})
+		fs = append(fs, field{"Host", limit(m.Host, 200)})
 	}
-	fs = append(fs, field{"特殊说明", limit(m.Note, 2000)})
+	fs = append(fs, field{"Note", limit(m.Note, 2000)})
 	return fs
 }
 
@@ -174,11 +174,11 @@ func (m Message) Markdown() string {
 	var b strings.Builder
 	b.WriteString("**" + m.Title() + "**\n")
 	for _, f := range m.fields() {
-		if f.label == "命令" {
-			fmt.Fprintf(&b, "> %s：`%s`\n", f.label, f.value)
+		if f.label == "Command" {
+			fmt.Fprintf(&b, "> %s: `%s`\n", f.label, f.value)
 			continue
 		}
-		fmt.Fprintf(&b, "> %s：%s\n", f.label, f.value)
+		fmt.Fprintf(&b, "> %s: %s\n", f.label, f.value)
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -187,7 +187,7 @@ func (m Message) Markdown() string {
 func (m Message) CardBody() string {
 	var b strings.Builder
 	for _, f := range m.fields() {
-		fmt.Fprintf(&b, "**%s**：%s\n", f.label, f.value)
+		fmt.Fprintf(&b, "**%s**: %s\n", f.label, f.value)
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -198,7 +198,7 @@ func (m Message) Text() string {
 	var b strings.Builder
 	b.WriteString(m.Title() + "\n")
 	for _, f := range m.fields() {
-		fmt.Fprintf(&b, "%s：%s\n", f.label, f.value)
+		fmt.Fprintf(&b, "%s: %s\n", f.label, f.value)
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -224,7 +224,7 @@ func ParseRobots(raw string) ([]Endpoint, error) {
 	add := func(kind Kind, value string) error {
 		value = strings.TrimSpace(value)
 		if value == "" {
-			return fmt.Errorf("%s 的 key/token 为空", kindName(kind))
+			return fmt.Errorf("empty key/token for %s", kindName(kind))
 		}
 		for _, e := range out {
 			if e.Kind == kind && strings.EqualFold(e.Key, value) {
@@ -238,7 +238,7 @@ func ParseRobots(raw string) ([]Endpoint, error) {
 	if strings.HasPrefix(raw, "{") {
 		var m map[string]string
 		if err := json.Unmarshal([]byte(raw), &m); err != nil {
-			return nil, fmt.Errorf("MESSAGE_ROBOT 不是合法的 JSON: %w", err)
+			return nil, fmt.Errorf("MESSAGE_ROBOT is not valid JSON: %w", err)
 		}
 		keys := make([]string, 0, len(m))
 		for k := range m {
@@ -248,7 +248,7 @@ func ParseRobots(raw string) ([]Endpoint, error) {
 		for _, k := range keys {
 			kind, ok := normalizeKind(k)
 			if !ok {
-				return nil, fmt.Errorf("MESSAGE_ROBOT 中无法识别的渠道 %q（支持 wecom / feishu）", k)
+				return nil, fmt.Errorf("unknown channel %q in MESSAGE_ROBOT (supported: wecom / feishu)", k)
 			}
 			if err := add(kind, m[k]); err != nil {
 				return nil, err
@@ -265,7 +265,7 @@ func ParseRobots(raw string) ([]Endpoint, error) {
 		if strings.Contains(part, "://") {
 			kind, ok := kindFromURL(part)
 			if !ok {
-				return nil, fmt.Errorf("无法根据 URL 判断机器人类型: %s", redactURL(part))
+				return nil, fmt.Errorf("cannot tell the robot kind from URL: %s", redactURL(part))
 			}
 			if err := add(kind, part); err != nil {
 				return nil, err
@@ -274,11 +274,11 @@ func ParseRobots(raw string) ([]Endpoint, error) {
 		}
 		sep := strings.IndexFunc(part, func(r rune) bool { return r == ':' || r == '=' })
 		if sep <= 0 || sep == len(part)-1 {
-			return nil, fmt.Errorf("无法识别的配置片段 %q，请使用 wecom:<key> 或 feishu:<token> 的形式", part)
+			return nil, fmt.Errorf("unrecognised config fragment %q; use wecom:<key> or feishu:<token>", part)
 		}
 		kind, ok := normalizeKind(part[:sep])
 		if !ok {
-			return nil, fmt.Errorf("MESSAGE_ROBOT 中无法识别的渠道 %q（支持 wecom / feishu）", part[:sep])
+			return nil, fmt.Errorf("unknown channel %q in MESSAGE_ROBOT (supported: wecom / feishu)", part[:sep])
 		}
 		if err := add(kind, part[sep+1:]); err != nil {
 			return nil, err
@@ -293,6 +293,9 @@ func splitParts(s string) []string {
 	})
 }
 
+// normalizeKind maps a channel name to a Kind. The Chinese aliases are kept on
+// purpose: older MESSAGE_ROBOT values used them and dropping them would break
+// existing deployments.
 func normalizeKind(s string) (Kind, bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "wecom", "wx", "wxwork", "qywx", "weixin", "企业微信", "work", "workwechat":
@@ -306,9 +309,9 @@ func normalizeKind(s string) (Kind, bool) {
 func kindName(k Kind) string {
 	switch k {
 	case KindWeCom:
-		return "企业微信"
+		return "WeCom"
 	case KindFeishu:
-		return "飞书"
+		return "Feishu"
 	}
 	return string(k)
 }
@@ -357,13 +360,13 @@ func postJSON(ctx context.Context, rawURL string, payload []byte) (int, []byte, 
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		// *url.Error embeds the full webhook URL (and therefore the token).
-		return 0, nil, fmt.Errorf("请求 %s 失败: %w", redactURL(rawURL), unwrapURLError(err))
+		return 0, nil, fmt.Errorf("request to %s failed: %w", redactURL(rawURL), unwrapURLError(err))
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return resp.StatusCode, nil, fmt.Errorf("读取 %s 的响应失败: %w", redactURL(rawURL), err)
+		return resp.StatusCode, nil, fmt.Errorf("reading the response from %s failed: %w", redactURL(rawURL), err)
 	}
 	return resp.StatusCode, body, nil
 }

@@ -56,12 +56,12 @@ func Notify(argv []string, endpoints []notify.Endpoint, note string, timeout tim
 // PrintDryRun writes what would be sent to every endpoint, without performing
 // any request. It is what `message -dry-run` uses.
 func PrintDryRun(w io.Writer, endpoints []notify.Endpoint, msg notify.Message) {
-	fmt.Fprintf(w, "message: dry-run，以下内容不会真正发送\n")
+	fmt.Fprintf(w, "message: dry-run, nothing below will actually be sent\n")
 	for i, ep := range endpoints {
 		if i > 0 {
 			fmt.Fprintln(w)
 		}
-		fmt.Fprintf(w, "===== %s 纯文本 =====\n%s\n", ep.Name(), msg.Text())
+		fmt.Fprintf(w, "===== %s plain text =====\n%s\n", ep.Name(), msg.Text())
 		if ep.Kind == notify.KindWeCom || ep.Kind == notify.KindFeishu {
 			fmt.Fprintf(w, "\n----- %s markdown -----\n%s\n", ep.Name(), msg.Markdown())
 		}
