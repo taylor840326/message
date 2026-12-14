@@ -42,7 +42,7 @@ jobs:
           version="${GITHUB_REF_NAME}"
           base="message-${version}-${GOOS}-${GOARCH}"
           mkdir -p dist
-          go build -trimpath -ldflags "-s -w -X main.version=${version}" -o "dist/${base}" .
+          go build -trimpath -ldflags "-s -w -X github.com/taylor840326/message.Version=${version}" -o "dist/${base}" ./cmd/message
           if [ "${GOOS}" = "windows" ]; then
             mv "dist/${base}" "dist/${base}.exe"
             (cd dist && zip -q "${base}.zip" "${base}.exe" && rm "${base}.exe")

@@ -1,0 +1,78 @@
+package message
+
+import (
+	"bytes"
+	"os/exec"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func requireSh(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("sh is not available on Windows")
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not found")
+	}
+	return sh
+}
+
+func TestExecuteExitCode(t *testing.T) {
+	sh := requireSh(t)
+
+	var stdout, stderr bytes.Buffer
+	res := ExecuteWith([]string{sh, "-c", "echo hi; exit 7"}, nil, &stdout, &stderr)
+
+	if res.ExitCode != 7 {
+		t.Fatalf("ExitCode = %d, want 7 (stderr: %s)", res.ExitCode, stderr.String())
+	}
+	if res.Signal != "" {
+		t.Fatalf("Signal = %q, want empty", res.Signal)
+	}
+	if res.Succeeded() {
+		t.Fatalf("Succeeded() = true for exit code %d", res.ExitCode)
+	}
+	if !strings.Contains(stdout.String(), "hi") {
+		t.Fatalf("child stdout was not captured: %q", stdout.String())
+	}
+	if res.Duration() <= 0 {
+		t.Fatalf("Duration() = %v, want > 0", res.Duration())
+	}
+	if !strings.Contains(res.Command, "exit 7") {
+		t.Fatalf("Command = %q, want the rendered command line", res.Command)
+	}
+}
+
+func TestExecuteStartFailure(t *testing.T) {
+	var stderr bytes.Buffer
+	res := ExecuteWith([]string{"message-no-such-binary-xyz"}, nil, nil, &stderr)
+
+	if res.ExitCode != 127 {
+		t.Fatalf("ExitCode = %d, want 127", res.ExitCode)
+	}
+	if !strings.Contains(stderr.String(), "无法启动") {
+		t.Fatalf("missing start failure hint on stderr: %q", stderr.String())
+	}
+}
+
+func TestExecuteNoCommand(t *testing.T) {
+	var stderr bytes.Buffer
+	res := ExecuteWith(nil, nil, nil, &stderr)
+
+	if res.ExitCode != 127 {
+		t.Fatalf("ExitCode = %d, want 127", res.ExitCode)
+	}
+	if !strings.Contains(stderr.String(), "未指定命令") {
+		t.Fatalf("missing hint on stderr: %q", stderr.String())
+	}
+}
+
+func TestExitStatusSuccess(t *testing.T) {
+	code, signal := ExitStatus(nil, nil)
+	if code != 0 || signal != "" {
+		t.Fatalf("ExitStatus(nil) = (%d, %q), want (0, \"\")", code, signal)
+	}
+}

@@ -30,3 +30,4 @@ $ message -- make -j8
 - 命令的 stdout/stderr 原样透传到终端，`message` 退出码与被包装命令一致
 - 推送失败只写 stderr，不改变退出码
 - 运行时零第三方依赖，单二进制；打 `v*` tag 自动发布 6 个平台产物
+- 结构为 `cmd/message` + 根包 `message` + 公开 `notify`，可作为 Go 库引用（见 README「作为库使用」）

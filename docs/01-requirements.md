@@ -26,6 +26,20 @@
 | R7 | GitHub 上配置自动编译，每次打新 tag 触发 | tag `v*` 触发 workflow，不是每次 push 都发版 | 推 `v0.1.0` 后 Actions 产出 Release |
 | R8 | 支持 windows / linux / macOS，CPU 架构 amd64 与 arm64 | 3 × 2 = 6 个产物 | Release 页面 6 个压缩包 + 校验和 |
 
+### 2.1 追加需求：标准项目结构 + 可被引用的库（本轮）
+
+v0.1.0 之后追加，不改变 R1–R8 的任何语义：
+
+| # | 追加要求 | 解读 | 验收点 |
+| --- | --- | --- | --- |
+| R9 | `main.go` / `main_test.go` 移入 `cmd/message/`，按通用 Go 项目布局组织 | `cmd/*` 只做进程接线（`os.Exit(run(...))`），不含业务逻辑；核心代码留在根包 | 根目录不再有 `main.go`；`go build ./cmd/message` 产出二进制；`cmd/message/main_test.go` 覆盖 CLI 行为 |
+| R10 | 仓库可作为 Go module 被其他项目 import，所有能力以导出函数提供 | 去掉 `internal/`（语言层面禁止外部 import）；执行、渲染、解析、推送、CLI 入口全部公开 | `go doc` 列出 `Execute/ExecuteWith/Report/SendAll/Notify/PrintDryRun/Main/Result`；外部模块 `replace` 后能编译并调用 |
+
+两点约束：
+
+- **行为完全不变**：CLI 选项、环境变量、三种渲染、退出码、错误文案、推送语义与 v0.1.0 逐字一致；分层只是搬家，不是重写。
+- **不新发版本**：本轮是结构调整，不 bump 版本、不打新 tag，v0.1.0 的 Release 与产物保持原样；`Version` 仍由 `-ldflags` 注入，默认 `dev`。
+
 ## 3. 隐含需求（用户没写，但一个「包装器」必须有）
 
 这些是 `time` 类工具的行为约定，不做就等于把用户的脚本弄坏：
@@ -64,3 +78,5 @@
 - [x] `-dry-run` 打印两种渠道的最终渲染结果且不产生网络请求
 - [x] 推 `v0.1.0` 后 Release 页面有 6 个平台产物与 `checksums.txt`，校验全部通过
 - [x] 从 Release 下载的 darwin-arm64 二进制 `--version` 输出 `message v0.1.0`
+- [x] 结构为 `cmd/message/main.go` + 根包 `message`，仓库内不存在 `internal/`
+- [x] 外部模块通过 `replace` 引入本仓库，可编译并调用 `Execute` / `Report` / `SendAll` / `notify.ParseRobots`

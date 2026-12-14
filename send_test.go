@@ -1,0 +1,96 @@
+package message
+
+import (
+	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/taylor840326/message/notify"
+)
+
+func sampleResult() Result {
+	start := time.Date(2026, 12, 14, 12, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	return Result{
+		Command:  "make -j8",
+		Host:     "builder-01",
+		Start:    start,
+		End:      start.Add(3*time.Minute + 20*time.Second),
+		ExitCode: 0,
+	}
+}
+
+func TestReportMapsResult(t *testing.T) {
+	res := sampleResult()
+	msg := Report(res, "每日构建")
+
+	if msg.Command != res.Command || msg.Host != res.Host {
+		t.Fatalf("Report lost command/host: %+v", msg)
+	}
+	if !msg.Start.Equal(res.Start) || !msg.End.Equal(res.End) {
+		t.Fatalf("Report lost timestamps: %+v", msg)
+	}
+	if msg.Duration != res.Duration() {
+		t.Fatalf("Duration = %v, want %v", msg.Duration, res.Duration())
+	}
+	if msg.Note != "每日构建" {
+		t.Fatalf("Note = %q", msg.Note)
+	}
+	if !strings.Contains(msg.Text(), "make -j8") {
+		t.Fatalf("rendered message is missing the command:\n%s", msg.Text())
+	}
+}
+
+func TestSendAllIndexAligned(t *testing.T) {
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"errcode":0,"errmsg":"ok"}`)
+	}))
+	defer okSrv.Close()
+
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"errcode":93000,"errmsg":"invalid webhook url"}`)
+	}))
+	defer badSrv.Close()
+
+	endpoints := []notify.Endpoint{
+		{Kind: notify.KindWeCom, Key: okSrv.URL},
+		{Kind: notify.KindWeCom, Key: badSrv.URL},
+	}
+	errs := SendAll(endpoints, Report(sampleResult(), ""), 2*time.Second)
+
+	if len(errs) != len(endpoints) {
+		t.Fatalf("len(errs) = %d, want %d", len(errs), len(endpoints))
+	}
+	if errs[0] != nil {
+		t.Fatalf("healthy endpoint reported an error: %v", errs[0])
+	}
+	if errs[1] == nil || !strings.Contains(errs[1].Error(), "93000") {
+		t.Fatalf("failing endpoint error = %v, want errcode 93000", errs[1])
+	}
+}
+
+func TestPrintDryRunCoversBothChannels(t *testing.T) {
+	endpoints := []notify.Endpoint{
+		{Kind: notify.KindWeCom, Key: "demo"},
+		{Kind: notify.KindFeishu, Key: "tok"},
+	}
+	var out bytes.Buffer
+	PrintDryRun(&out, endpoints, Report(sampleResult(), "每日构建"))
+
+	got := out.String()
+	for _, want := range []string{
+		"dry-run",
+		"===== 企业微信 纯文本 =====",
+		"----- 企业微信 markdown -----",
+		"===== 飞书 纯文本 =====",
+		"----- 飞书 markdown -----",
+		"特殊说明：每日构建",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("dry-run output is missing %q:\n%s", want, got)
+		}
+	}
+}

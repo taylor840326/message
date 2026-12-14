@@ -7,21 +7,23 @@
 ```
 message [选项] -- <命令> [参数...]
    │
-   ├─1─ 解析自身选项（到第一个非选项参数/`--` 为止），剩余 argv 归子命令
+   ├─1─ message.Main：解析自身选项（到第一个非选项参数/`--` 为止），剩余 argv 归子命令
    │
-   ├─2─ exec 子命令：stdin/stdout/stderr 直接继承本进程（不管道、不缓冲）
+   ├─2─ message.ExecuteWith：exec 子命令，stdin/stdout/stderr 直接继承本进程（不管道、不缓冲）
    │       └─ 同时监听 SIGINT/SIGTERM，转发给子进程；二次信号直接 SIGKILL
    │
-   ├─3─ 等待结束，计算退出码：正常退出→ExitCode；被信号杀→128+信号值；启动失败→127
+   ├─3─ Result：等待结束，计算退出码：正常退出→ExitCode；被信号杀→128+信号值；启动失败→127
    │
-   ├─4─ 组装 Message：命令行、开始/完成时间、耗时、退出码、主机名、备注
+   ├─4─ message.Report → notify.Message：命令行、开始/完成时间、耗时、退出码、主机名、备注
    │
-   ├─5─ 解析 MESSAGE_ROBOT → []Endpoint（0 个则静默跳过）
+   ├─5─ notify.ParseRobots：解析 MESSAGE_ROBOT → []Endpoint（0 个则静默跳过）
    │
-   └─6─ 并发推送到每个渠道（独立超时），失败只写 stderr → 最后以子命令退出码退出
+   └─6─ message.SendAll：并发推送到每个渠道（独立超时），失败只写 stderr → 最后以子命令退出码退出
 ```
 
 关键点：**第 3 步先于第 6 步，且第 6 步永远不影响返回值**。这样无论推送是否成功，`message` 对上层脚本而言都等价于「直接跑那条命令」。
+
+六个步骤都是导出的公共函数（见 §11），CLI 只是把它们串起来；库调用者可以只取其中一段，例如只用 `Execute` 计时、只把 `SendAll` 嵌进自己的流水线。
 
 ## 2. 关键决策与取舍
 
@@ -38,8 +40,11 @@ message [选项] -- <命令> [参数...]
 | D9 | `MESSAGE_ROBOT` 支持四种写法，**裸 token 直接报错** | 只有一种写法 / 裸 token 猜渠道 | 四种写法覆盖环境变量、`docker -e`、JSON 配置、塞整条 webhook；裸 token 无法判断渠道，猜错会「静默发到错的机器人」——宁可报错 |
 | D10 | 运行时**零第三方依赖** | 用 cobra / urfave-cli / 日志库 | 依赖越少越好审计、越好交叉编译（`CGO_ENABLED=0` 静态）；本工具的需求用标准库 `flag` + `net/http` + `os/exec` 完全覆盖 |
 | D11 | 用自己的 `flag.FlagSet`，解析到第一个非选项参数就停 | 全量解析所有 `-` 开头的参数 | 否则 `message -- ls --version` 会把 `--version` 当成自己的选项吞掉（需求 I7） |
-| D12 | 版本号用 `-ldflags -X main.version` 注入 | 运行时读 git / 生成 version.go | 编译期注入零成本、可复现；`go run` 时自然回落为 `dev` |
+| D12 | 版本号用 `-ldflags -X github.com/taylor840326/message.Version` 注入 | 运行时读 git / 生成 version.go | 编译期注入零成本、可复现；`go run` 时自然回落为 `dev`；版本变量必须是**导出**的包级变量，否则外部模块无法在构建时覆写 |
 | D13 | token 只在内存里拼 URL，错误路径统一走 `redactURL` | 原样打印错误 | `*url.Error` 会把完整 webhook（含 token）拼进错误串，一旦进日志就是凭证泄漏（需求 I6） |
+| D14 | 标准 Go 布局：入口 `cmd/message/`，核心逻辑留根包 `message` | 单文件 `main.go` | `cmd/*` 按约定只做进程接线（`os.Exit(run(...))`），业务逻辑留在可 import 的包；单文件 main 既不能复用，也无法被别的项目引用（需求 R9/R10） |
+| D15 | `notify` 从 `internal/notify` 移到公开包 `notify` | 保留 `internal/` | `internal/` 是语言层面的 import 禁令，与「所有函数可被外部调用」直接冲突；且 `notify.Endpoint` / `notify.Message` 出现在 `SendAll`、`Notify`、`Main` 的签名里，必须公开 |
+| D16 | 库函数接收显式 stdio（`io.Reader`/`io.Writer`）并返回 `Result` | 直接读写 `os.Stdout` | 让调用方与测试可以注入缓冲；CLI 仍传 `os.Stdin/os.Stdout/os.Stderr`，终端行为不变（D2 不破） |
 
 ## 3. 参数解析
 
@@ -62,13 +67,14 @@ message [选项] -- <命令> [参数...]
 
 ## 4. 执行器
 
-`execute(argv)` 的职责边界：**只负责跑和量，不负责判断成败语义**。
+`ExecuteWith(argv, stdin, stdout, stderr)` 的职责边界：**只负责跑和量，不负责判断成败语义**；`Execute(argv)` 是它继承 `os.Stdin/Stdout/Stderr` 的简写。
 
-- `exec.Command(argv[0], argv[1:]...)`，stdio 三项都赋 `os.Stdin/Stdout/Stderr`；
-- 启动失败（`ENOENT`、`EACCES`）→ 立即返回 `code=127`，stderr 打印 `message: 无法启动 "x": ...`；
-- 成功启动后 `signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)`，goroutine 把信号转给 `cmd.Process`；
+- `exec.Command(argv[0], argv[1:]...)`，stdio 三项用调用方传入的 reader/writer（nil 回落 `os.Stdin/Stdout/Stderr`）；
+- 空 argv → 直接 `ExitCode=127` + `message: 未指定命令`（不 panic）；
+- 启动失败（`ENOENT`、`EACCES`）→ 立即返回 `ExitCode=127`，stderr 打印 `message: 无法启动 "x": ...`；
+- 成功启动后 `signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)`，goroutine 把信号转给 `cmd.Process`；`defer close(done)` 保证函数返回时 goroutine 退出（库可反复调用，不泄漏）；
 - 用 `atomic.Bool` 记录「是否已经转发过一次」，第二次直接 `Kill()`；
-- `cmd.Wait()` 返回后统一走 `exitStatus()` 折算退出码。
+- `cmd.Wait()` 返回后统一走 `ExitStatus(err, ps)` 折算退出码；结果装进 `Result`（命令行、主机、起止时间、退出码、信号）。
 
 ## 5. 消息模型与渲染
 
@@ -91,7 +97,7 @@ type Message struct {
 
 | 顺序 | 标签 | 值来源 | 截断 |
 | --- | --- | --- | --- |
-| 1 | 命令 | `joinCommand(argv)` | 2000 rune，换行→空格，反引号→单引号 |
+| 1 | 命令 | `JoinCommand(argv)` | 2000 rune，换行→空格，反引号→单引号 |
 | 2 | 开始 | `Start`，`2006-01-02 15:04:05 -0700` | — |
 | 3 | 完成 | `End` | — |
 | 4 | 耗时 | `Duration`；< 1s 用 `123ms`，否则 `1.234s`/`3m20s` | — |
@@ -140,13 +146,14 @@ https://open.feishu.cn/.../hook/xxx        完整 URL
 ## 7. 推送
 
 ```
-for ep in endpoints:            // goroutine 并发
-    ctx = WithTimeout(10s)
-    err = ep.Send(ctx, msg)     // wecom: POST ?key=...；feishu: POST /hook/<token>
-    成功 → stderr: "message: 已推送 企业微信"（-quiet 时静默）
-    失败 → 收集 "企业微信(企业微信:****): 原因"
-等待全部完成 → 按字符串排序输出错误
+errs := SendAll(endpoints, msg, 10s)   // goroutine 并发，每个渠道独立 WithTimeout
+for i, ep := range endpoints:
+    errs[i] == nil → stderr: "message: 已推送 企业微信"（-quiet 时静默）
+    errs[i] != nil → 收集 "企业微信(企业微信:****): 原因"
+按字符串排序后统一打印错误
 ```
+
+`SendAll` 返回与 `endpoints` **下标对齐**的 `[]error`，它不打印、不决定格式——「哪条失败属于哪个渠道、怎么汇报」由调用方（CLI 是 `Main`）决定，库调用者可以自己接管日志。
 
 - 企业微信：HTTP 状态 200 且 `errcode == 0` 才算成功，否则把 `errcode/errmsg` 带出来；
 - 飞书：`code == 0 && StatusCode == 0` 才算成功；卡片失败会自动再发一次 `msg_type=text`，两次都失败才报错（错误信息同时带卡片与文本的失败原因）；
@@ -175,12 +182,65 @@ for ep in endpoints:            // goroutine 并发
 | 用户 Ctrl-C | 子进程收到 SIGINT；若忽略，第二次 Ctrl-C 由 `message` 发 SIGKILL |
 | 子进程 `setpgid` 自成进程组 | 转发逻辑保证仍能收到信号（这是 D4 的意义） |
 | `MESSAGE_BODY` 含换行 | 原样进入消息（多行备注），仅在超过 2000 rune 时截断 |
-| 命令名含空格 | 不可能：argv 已经由 shell 切分；`joinCommand` 只负责还原显示 |
+| 命令名含空格 | 不可能：argv 已经由 shell 切分；`JoinCommand` 只负责还原显示 |
 | Windows | 信号部分退化（无 SIGTERM 概念），退出码与退出捕获照常；三平台共用一套代码 |
 
 ## 10. 测试策略
 
-- `internal/notify`：`httptest` 起假 webhook，断言请求体（`msgtype`、markdown content、卡片 header）、错误码分支、飞书卡片→文本回退（断言两次请求）、`Redacted` 不泄漏；
-- `main`：`joinCommand` 的引号用例（空格、空串、单引号、shell 元字符）；
+- `notify`：`httptest` 起假 webhook，断言请求体（`msgtype`、markdown content、卡片 header）、错误码分支、飞书卡片→文本回退（断言两次请求）、`Redacted` 不泄漏；
+- 根包 `message`：`ExecuteWith` 的退出码/启动失败/空 argv、`Report` 的字段映射、`SendAll` 的下标对齐、`PrintDryRun` 的双渠道渲染、`JoinCommand/ShellQuote` 的引号用例（空格、空串、单引号、shell 元字符）；
+- `cmd/message`：只测 CLI 接线——`-version`、`-h`、无命令、未知选项、`--` 之后的参数归子命令、退出码透传、`-dry-run` 输出双渠道渲染（用缓冲替代真实 stdio，不碰网络）；
 - CI 跑 `gofmt -l` + `go vet` + `go test -race`；
-- 端到端：`-dry-run` 验证渲染；真实 webhook 由使用者自测（仓库不保存任何 token）。
+- 端到端：`-dry-run` 验证渲染；真实 webhook 由使用者自测（仓库不保存任何 token）；
+- 可引用性：临时模块 `replace` 到本仓库，`go build` 后调用 `Execute/Report/SendAll/notify.ParseRobots`（验证 `internal/` 已消失、导出面够用）。
+
+## 11. 项目结构与库化
+
+### 11.1 布局
+
+```
+message/
+├── cmd/
+│   └── message/
+│       ├── main.go        # package main：main() → os.Exit(run(...))，run 转发给 message.Main
+│       └── main_test.go   # CLI 级测试（flag/help/--/退出码/dry-run）
+├── message.go             # package message：Version、usageText、Main（CLI 编排）
+├── exec.go                # Result、Execute/ExecuteWith、ExitStatus、Hostname
+├── shell.go               # JoinCommand、ShellQuote
+├── send.go                # Report、SendAll、Notify、PrintDryRun
+├── notify/                # 公开通知包：模型/渲染/解析/协议（原 internal/notify）
+│   ├── notify.go
+│   ├── wecom.go
+│   ├── feishu.go
+│   └── notify_test.go
+├── go.mod                 # module github.com/taylor840326/message
+├── docs/
+└── Makefile               # build/install/dist 均指向 ./cmd/message
+```
+
+依赖方向：`cmd/message` → `message` → `notify`；反过来都不 import。`notify` 不知道命令怎么跑，`message` 不知道消息怎么发，`cmd` 什么都不知道——它只把进程交出去。
+
+### 11.2 导出面
+
+| 函数 / 类型 | 作用 | 典型用法 |
+| --- | --- | --- |
+| `Version` | 版本字符串，`-ldflags -X` 覆写 | `message --version` |
+| `Execute(argv)` / `ExecuteWith(argv, stdin, stdout, stderr)` | 执行并计时，返回 `Result` | 只要「跑 + 耗时 + 退出码」 |
+| `Result`（`Duration()`、`Succeeded()`） | 一次执行的结果 | 自定义判断/落库 |
+| `ExitStatus(err, ps)` | 把 `Wait` 错误折算成退出码与信号名 | 复用自己的执行逻辑时复用折算 |
+| `Hostname()` | 主机名（取不到返回空） | 拼自检信息 |
+| `JoinCommand(argv)` / `ShellQuote(s)` | 还原可直接粘贴的 shell 命令行 | 日志、告警文案 |
+| `Report(res, note)` | `Result` → `notify.Message` | 组装消息 |
+| `SendAll(endpoints, msg, timeout)` | 并发推送，返回下标对齐的 `[]error` | 嵌进自己的告警链路 |
+| `Notify(argv, endpoints, note, timeout)` | `Execute` + `Report` + `SendAll` 一步到位 | 最省事的库用法 |
+| `PrintDryRun(w, endpoints, msg)` | 渲染将要发送的内容 | 预览 |
+| `Main(args, stdin, stdout, stderr)` | 完整 CLI，返回退出码 | 自己包一层 main |
+| `notify.ParseRobots(env)` | `MESSAGE_ROBOT` → `[]Endpoint` | 复用配置解析 |
+
+### 11.3 为什么这么切
+
+- **`cmd/` 只接线**：Go 的约定是 `cmd/<binary>` 放进程入口；这样二进制名、`go install` 路径、CI 构建路径都自然确定，而 `main` 包本身不可被 import。
+- **`internal/` 必须去掉**：`internal` 的可见性限制由编译器强制执行，外部模块 import 会直接编译失败——与 R10 冲突。`notify.Endpoint` 又出现在 `SendAll`/`Notify`/`Main` 的签名里，公开是唯一自洽的选择。
+- **`Version` 放根包且导出**：`-X` 只能覆写已存在的字符串变量，路径必须与包导入路径一致；放在 `cmd/message` 里外部无法覆写，放在根包则 CLI 与库共用同一个值。
+- **库层不打印**：`SendAll` 返回错误而不打印，`PrintDryRun` 接收 `io.Writer`——库不该替调用方决定日志去哪。CLI 的行为（stderr 文案、排序）完全留在 `Main` 里，因此重构前后终端输出逐字一致。
+- **不动发布链路**：`Makefile` / `release.yml` 只改构建路径（`./cmd/message`）与 `-X` 路径，产物名、六平台矩阵、校验和逻辑均不变；本轮不打新 tag。

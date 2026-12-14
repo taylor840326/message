@@ -15,6 +15,7 @@ $ MESSAGE_ROBOT=wecom:<key>,feishu:<token> message -- make -j8
 - 运行时**零第三方依赖**，单个静态二进制
 - 多平台交叉编译：Linux / macOS / Windows × amd64 / arm64（GitHub Actions 打 tag 自动发布）
 - 推送失败只打印到 stderr，不改变命令本身的退出码
+- 可作为 Go 库引用（`message.Execute` / `Report` / `SendAll` / `notify.ParseRobots`），也可只取其中一段
 
 ## 文档
 
@@ -37,7 +38,7 @@ $ sudo install -m 0755 message /usr/local/bin/message
 ### 从源码安装
 
 ```console
-$ go install github.com/taylor840326/message@latest
+$ go install github.com/taylor840326/message/cmd/message@latest
 ```
 
 ## 用法
@@ -120,6 +121,47 @@ MESSAGE_ROBOT="https://open.feishu.cn/open-apis/bot/v2/hook/<token>"
 $ MESSAGE_ROBOT=wecom:demo MESSAGE_BODY="每日构建" message -dry-run -- sh -c 'echo hi; sleep 1'
 ```
 
+## 作为库使用
+
+仓库是普通 Go module，根包 `message` 与 `notify` 都可以直接 import（不经过 `internal/`）：
+
+```go
+import (
+    "log"
+    "os"
+    "time"
+
+    "github.com/taylor840326/message"
+    "github.com/taylor840326/message/notify"
+)
+
+func main() {
+    endpoints, err := notify.ParseRobots(os.Getenv("MESSAGE_ROBOT"))
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    // 一行：跑命令 + 推送
+    res, errs := message.Notify([]string{"make", "-j8"}, endpoints, "每日构建", 10*time.Second)
+    for _, err := range errs {
+        log.Println("push failed:", err)
+    }
+    os.Exit(res.ExitCode)
+}
+```
+
+各层也可以单独取用：
+
+| API | 用途 |
+| --- | --- |
+| `message.Execute(argv)` / `ExecuteWith(...)` | 只执行并计时，返回 `Result`（退出码、信号、起止时间） |
+| `message.Report(res, note)` | 把 `Result` 转成 `notify.Message` |
+| `message.SendAll(endpoints, msg, timeout)` | 并发推送到任意数量渠道，错误按下标对齐 |
+| `message.JoinCommand(argv)` | 还原可直接粘贴重跑的命令行 |
+| `message.Main(args, stdin, stdout, stderr)` | 完整 CLI 行为，返回退出码 |
+
+`notify` 包提供 `ParseRobots`、`Message.Text/Markdown/CardBody`、`Endpoint.Send`，实现见 [docs/02-design.md](docs/02-design.md) §11。
+
 ## 企业微信 / 飞书机器人怎么建
 
 - 企业微信：群聊 → 右上角 `...` → 群机器人 → 添加 → 复制 Webhook 里的 `key`。
@@ -129,7 +171,7 @@ $ MESSAGE_ROBOT=wecom:demo MESSAGE_BODY="每日构建" message -dry-run -- sh -c
 
 ```console
 $ make check   # gofmt + go vet + go test
-$ make build   # 产出 bin/message
+$ make build   # 产出 bin/message（构建目标 ./cmd/message）
 $ make dist    # 交叉编译 6 个平台到 dist/
 ```
 
