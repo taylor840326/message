@@ -16,3 +16,6 @@ coverage.*
 .DS_Store
 .idea/
 .vscode/
+
+# Local handoff notes (not published)
+*.local.md
