@@ -239,7 +239,7 @@ The same English-first policy applies here: new code comments and user-visible s
 
 | Check | Command / run | Result |
 | --- | --- | --- |
-| CI | `git push` to main of the English-first change | TODO |
-| Release | re-published `v0.2.0` after deleting the previous tag/Release | TODO |
-| Asset checksums | `gh release download v0.2.0 --repo taylor840326/message && shasum -a 256 -c checksums.txt` | TODO |
-| Public output | `./message-v0.2.0-darwin-arm64 -version` / `-dry-run` / `-- sh -c 'exit 7'` | TODO |
+| CI | push main triggered run `49219771252` | success (cache restore warning is harmless noise: zero dependencies, no `go.sum`) |
+| Release | deleted the previous tag/Release, then pushed the new `v0.2.0`: run `49219919387` | success, 6 artifacts + `checksums.txt` |
+| Asset checksums | `gh release download v0.2.0 --repo taylor840326/message` then `shasum -a 256 -c checksums.txt` | all 6 files `OK` |
+| Public output | `./message-v0.2.0-darwin-arm64 -version` / `-dry-run` / `-- sh -c 'exit 7'` | `message v0.2.0`; dry-run renders English text for both channels; exit code `7` |

@@ -232,8 +232,8 @@ message ── Send ──► 404/timeout ──► 收集错误 ──► stder
 
 | 检查项 | 命令 / run | 结果 |
 | --- | --- | --- |
-| CI | 英文优先改动 push main 触发的 run | TODO |
-| Release | 删除旧 tag/Release 后重新发布 `v0.2.0` 的 run | TODO |
-| 产物完整性 | `gh release download v0.2.0 --repo taylor840326/message && shasum -a 256 -c checksums.txt` | TODO |
+| CI | 英文优先改动 push main 触发的 run `49219771252` | success（cache 恢复告警为无害噪声：零依赖无 `go.sum`） |
+| Release | 删除旧 tag/Release 后重新发布 `v0.2.0` 的 run `49219919387` | success，6 个产物 + `checksums.txt` |
+| 产物完整性 | `gh release download v0.2.0 --repo taylor840326/message` 后 `shasum -a 256 -c checksums.txt` | 6 个文件全部 `OK` |
 | 版本注入 | 发布二进制 `-version` | `message v0.2.0` |
-| 英文输出 | 发布二进制 `-dry-run` / `-h`；`-- sh -c 'exit 7'` | 全英文渲染；退出码 `7` |
+| 英文输出 | 发布二进制 `-dry-run` / `-h`；`-- sh -c 'exit 7'` | 全英文渲染（双渠道）；退出码 `7` |
