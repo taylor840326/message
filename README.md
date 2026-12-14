@@ -16,6 +16,13 @@ $ MESSAGE_ROBOT=wecom:<key>,feishu:<token> message -- make -j8
 - 多平台交叉编译：Linux / macOS / Windows × amd64 / arm64（GitHub Actions 打 tag 自动发布）
 - 推送失败只打印到 stderr，不改变命令本身的退出码
 
+## 文档
+
+- [docs/README.md](docs/README.md) — 文档索引
+- [需求](docs/01-requirements.md)：背景、需求拆解、范围边界、验收标准
+- [实现方案](docs/02-design.md)：执行流程、关键设计取舍、渲染与协议、退出码、边界情况
+- [架构](docs/03-architecture.md)：组件与分层、数据模型、时序、错误与安全模型、发布流程、扩展点
+
 ## 安装
 
 ### 下载二进制

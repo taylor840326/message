@@ -1,0 +1,186 @@
+# 02 · 实现方案
+
+本文回答「为什么这么实现」：流程、关键取舍、渲染与协议细节、边界情况。代码位置见 [03-architecture.md](03-architecture.md)。
+
+## 1. 总体流程
+
+```
+message [选项] -- <命令> [参数...]
+   │
+   ├─1─ 解析自身选项（到第一个非选项参数/`--` 为止），剩余 argv 归子命令
+   │
+   ├─2─ exec 子命令：stdin/stdout/stderr 直接继承本进程（不管道、不缓冲）
+   │       └─ 同时监听 SIGINT/SIGTERM，转发给子进程；二次信号直接 SIGKILL
+   │
+   ├─3─ 等待结束，计算退出码：正常退出→ExitCode；被信号杀→128+信号值；启动失败→127
+   │
+   ├─4─ 组装 Message：命令行、开始/完成时间、耗时、退出码、主机名、备注
+   │
+   ├─5─ 解析 MESSAGE_ROBOT → []Endpoint（0 个则静默跳过）
+   │
+   └─6─ 并发推送到每个渠道（独立超时），失败只写 stderr → 最后以子命令退出码退出
+```
+
+关键点：**第 3 步先于第 6 步，且第 6 步永远不影响返回值**。这样无论推送是否成功，`message` 对上层脚本而言都等价于「直接跑那条命令」。
+
+## 2. 关键决策与取舍
+
+| # | 决策 | 备选方案 | 为什么 |
+| --- | --- | --- | --- |
+| D1 | 独立的 Go 二进制，`message -- cmd` | shell 函数 / `trap` 包装 | 跨平台（Windows 无 bash trap）、可分发、不依赖用户改 shell 配置；Go 交叉编译 6 平台零成本 |
+| D2 | 子进程**继承** stdio，不 pipe + tee | pipe 后自己转发并缓存输出 | 继承后终端行为、isatty 判断、管道、颜色、进度条全部保持原样；pipe 会改变子进程行为（很多程序检测到非 tty 就关掉颜色/进度），还要处理 SIGPIPE 与截断 |
+| D3 | 退出码用 `ps.Sys().(syscall.WaitStatus)` 判定 `Signaled()` | 直接用 `ee.ExitCode()` | `ExitCode()` 对「被信号杀死」返回 -1，无法区分 SIGKILL/SIGTERM，也没有 137/143 语义；`WaitStatus` 能拿到真实信号 |
+| D4 | 信号转发：SIGINT/SIGTERM 转给子进程，**第二次**信号直接 `Kill()` | 只转发不升级 / 不转发 | 子进程通常在同一个进程组里本来就能收到 Ctrl-C，转发覆盖 systemd、setsid 等场景；升级为 SIGKILL 防止「子进程忽略 TERM 导致包装器永远挂着」 |
+| D5 | 多渠道路由用 goroutine + WaitGroup 并发 | 顺序发送 | 两个群机器人互不相关，串行会把总耗时变成两倍；单渠道慢/挂不拖累另一个 |
+| D6 | 每个渠道独立 `context.WithTimeout`（默认 10s） | 全局一个超时 | 一个渠道卡住不应吃掉另一个渠道的预算；`http.Client` 另有 20s 兜底 |
+| D7 | 推送错误聚合后排序输出，不中断 | 遇错即返回 | 用户需要一次看到「哪个渠道、什么原因」；日志顺序稳定便于比对 |
+| D8 | 飞书「交互式卡片优先，失败回退纯文本」 | 只用卡片 / 只用文本 | 卡片可读性远好于纯文本；但部分自定义机器人没开卡片权限（返回 `code != 0`），回退保证消息不丢 |
+| D9 | `MESSAGE_ROBOT` 支持四种写法，**裸 token 直接报错** | 只有一种写法 / 裸 token 猜渠道 | 四种写法覆盖环境变量、`docker -e`、JSON 配置、塞整条 webhook；裸 token 无法判断渠道，猜错会「静默发到错的机器人」——宁可报错 |
+| D10 | 运行时**零第三方依赖** | 用 cobra / urfave-cli / 日志库 | 依赖越少越好审计、越好交叉编译（`CGO_ENABLED=0` 静态）；本工具的需求用标准库 `flag` + `net/http` + `os/exec` 完全覆盖 |
+| D11 | 用自己的 `flag.FlagSet`，解析到第一个非选项参数就停 | 全量解析所有 `-` 开头的参数 | 否则 `message -- ls --version` 会把 `--version` 当成自己的选项吞掉（需求 I7） |
+| D12 | 版本号用 `-ldflags -X main.version` 注入 | 运行时读 git / 生成 version.go | 编译期注入零成本、可复现；`go run` 时自然回落为 `dev` |
+| D13 | token 只在内存里拼 URL，错误路径统一走 `redactURL` | 原样打印错误 | `*url.Error` 会把完整 webhook（含 token）拼进错误串，一旦进日志就是凭证泄漏（需求 I6） |
+
+## 3. 参数解析
+
+```console
+message [选项] <命令> [参数...]
+message [选项] -- <命令> [参数...]
+```
+
+- `flag.FlagSet` 遇到第一个非选项参数即停止解析，之后所有参数（包括 `-x`）都归子命令；
+- `--` 作为显式分隔符，用于「子命令第一个参数就想以 `-` 开头」的情况；
+- 没有给命令、或给了未知选项 → 打印 usage，退出码 `2`；
+- `-h` / `--help` → 打印 usage，退出码 `0`。
+
+| 选项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `-dry-run` | false | 打印将要发送的内容，不发送 |
+| `-quiet` | false | 不打印「已推送 xx」成功提示 |
+| `-timeout` | `10s` | 每个渠道的推送超时 |
+| `-version` | false | 打印 `message <version>` |
+
+## 4. 执行器
+
+`execute(argv)` 的职责边界：**只负责跑和量，不负责判断成败语义**。
+
+- `exec.Command(argv[0], argv[1:]...)`，stdio 三项都赋 `os.Stdin/Stdout/Stderr`；
+- 启动失败（`ENOENT`、`EACCES`）→ 立即返回 `code=127`，stderr 打印 `message: 无法启动 "x": ...`；
+- 成功启动后 `signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)`，goroutine 把信号转给 `cmd.Process`；
+- 用 `atomic.Bool` 记录「是否已经转发过一次」，第二次直接 `Kill()`；
+- `cmd.Wait()` 返回后统一走 `exitStatus()` 折算退出码。
+
+## 5. 消息模型与渲染
+
+一条消息的形状由 `notify.Message` 决定：
+
+```go
+type Message struct {
+	Command  string        // 命令行（已做 shell 引号还原）
+	Host     string        // 主机名，取不到则为空
+	Start    time.Time
+	End      time.Time
+	Duration time.Duration // End - Start
+	ExitCode int
+	Signal   string        // 非空表示被信号中断
+	Note     string        // MESSAGE_BODY，可为空
+}
+```
+
+### 5.1 字段顺序（三种渲染完全一致）
+
+| 顺序 | 标签 | 值来源 | 截断 |
+| --- | --- | --- | --- |
+| 1 | 命令 | `joinCommand(argv)` | 2000 rune，换行→空格，反引号→单引号 |
+| 2 | 开始 | `Start`，`2006-01-02 15:04:05 -0700` | — |
+| 3 | 完成 | `End` | — |
+| 4 | 耗时 | `Duration`；< 1s 用 `123ms`，否则 `1.234s`/`3m20s` | — |
+| 5 | 退出码 | `ExitCode` | — |
+| 6 | 主机 | `Hostname()`；为空则整行省略 | 200 rune |
+| 7 | 特殊说明 | `MESSAGE_BODY`；为空则**保留标签、值为空** | 2000 rune |
+
+### 5.2 三种渲染
+
+| 渲染 | 用在哪 | 特点 |
+| --- | --- | --- |
+| `Text()` | `-dry-run` 输出、飞书文本回退 | 纯文本，首行标题，之后 `标签：值` |
+| `Markdown()` | 企业微信群机器人（`msgtype=markdown`） | 首行加粗标题；字段用 `> ` 引用块；命令值用反引号包住 |
+| `CardBody()` | 飞书交互式卡片 `div.lark_md` | 标签加粗；不用反引号（lark_md 行内代码语法不同） |
+
+标题（`Title()`）三态：
+
+| 状态 | 文案 | 飞书卡片 header 颜色 |
+| --- | --- | --- |
+| 成功 | `✅ 命令执行完成` | green |
+| 被信号中断 | `⚠️ 命令被中断（signal: killed）` | orange |
+| 失败 | `❌ 命令执行失败（退出码 7）` | red |
+
+命令行的引号还原：参数里只含 `[A-Za-z0-9_@%+=:,./-]` 原样输出，否则单引号包裹并把内部 `'` 转成 `'\''`，空串输出 `''`。这样群里看到的是**可以直接复制粘贴重跑**的命令行。
+
+## 6. 配置解析（`MESSAGE_ROBOT`）
+
+```
+wecom:<key>                         单渠道
+wecom:<key>,feishu:<token>          逗号/分号/空白/换行分隔，可混用
+wecom=<key>;feishu=<token>          等号形式
+{"wecom":"<key>","feishu":"<token>"} JSON 形式（键按字典序解析，结果确定）
+https://qyapi.weixin.qq.com/...?key=xxx    完整 URL（按 host 判渠道）
+https://open.feishu.cn/.../hook/xxx        完整 URL
+```
+
+规则：
+
+1. 空值 → 返回空列表（调用方静默跳过推送）；
+2. 渠道别名：`wecom|wx|wxwork|qywx|weixin|work|workwechat|企业微信`、`feishu|lark|fs|飞书`；
+3. 裸 token（无分隔符/无 `://`）→ 报错，**不猜渠道**；
+4. 空 key → 报错；
+5. 同一渠道 + 同一 key（忽略大小写）→ 去重，避免重复发两条；
+6. URL 形式按 host 判定：含 `weixin.qq.com`/`qyapi.weixin` → 企业微信；含 `feishu`/`larksuite` → 飞书。
+
+## 7. 推送
+
+```
+for ep in endpoints:            // goroutine 并发
+    ctx = WithTimeout(10s)
+    err = ep.Send(ctx, msg)     // wecom: POST ?key=...；feishu: POST /hook/<token>
+    成功 → stderr: "message: 已推送 企业微信"（-quiet 时静默）
+    失败 → 收集 "企业微信(企业微信:****): 原因"
+等待全部完成 → 按字符串排序输出错误
+```
+
+- 企业微信：HTTP 状态 200 且 `errcode == 0` 才算成功，否则把 `errcode/errmsg` 带出来；
+- 飞书：`code == 0 && StatusCode == 0` 才算成功；卡片失败会自动再发一次 `msg_type=text`，两次都失败才报错（错误信息同时带卡片与文本的失败原因）；
+- HTTP 客户端 20s 兜底，响应体最多读 1 MiB；
+- 所有报错路径都经过 `redactURL`：`?key=****`、`/hook/****`；`*url.Error` 被 `unwrapURLError` 剥掉外层（外层字符串含完整 URL）。
+
+## 8. 退出码
+
+| 场景 | 退出码 | 来源 |
+| --- | --- | --- |
+| 命令成功 | `0` | `ExitCode` |
+| 命令失败 | 命令的退出码 | `ExitCode` |
+| 命令被信号杀死 | `128 + 信号值` | `WaitStatus.Signal()` |
+| 命令无法启动 | `127` | `cmd.Start()` 失败 |
+| `message` 参数错误 / 未给命令 | `2` | `flag` 解析失败 |
+| `-h` | `0` | `flag.ErrHelp` |
+| `MESSAGE_ROBOT` 非法 | 子命令退出码 | 只打印错误、跳过推送 |
+| 推送失败 | 子命令退出码 | 只打印错误 |
+
+## 9. 边界情况
+
+| 情况 | 行为 |
+| --- | --- |
+| 命令输出巨大 | 与 `message` 无关：stdio 是继承的，不经过本进程内存 |
+| 命令是交互式 TUI | stdio 继承，TUI 正常工作；结束前终端被 TUI 占用，推送在其后 |
+| 用户 Ctrl-C | 子进程收到 SIGINT；若忽略，第二次 Ctrl-C 由 `message` 发 SIGKILL |
+| 子进程 `setpgid` 自成进程组 | 转发逻辑保证仍能收到信号（这是 D4 的意义） |
+| `MESSAGE_BODY` 含换行 | 原样进入消息（多行备注），仅在超过 2000 rune 时截断 |
+| 命令名含空格 | 不可能：argv 已经由 shell 切分；`joinCommand` 只负责还原显示 |
+| Windows | 信号部分退化（无 SIGTERM 概念），退出码与退出捕获照常；三平台共用一套代码 |
+
+## 10. 测试策略
+
+- `internal/notify`：`httptest` 起假 webhook，断言请求体（`msgtype`、markdown content、卡片 header）、错误码分支、飞书卡片→文本回退（断言两次请求）、`Redacted` 不泄漏；
+- `main`：`joinCommand` 的引号用例（空格、空串、单引号、shell 元字符）；
+- CI 跑 `gofmt -l` + `go vet` + `go test -race`；
+- 端到端：`-dry-run` 验证渲染；真实 webhook 由使用者自测（仓库不保存任何 token）。
