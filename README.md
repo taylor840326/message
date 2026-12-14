@@ -32,7 +32,7 @@ $ MESSAGE_ROBOT=wecom:<key>,feishu:<token> message -- make -j8
 
 ```console
 $ tar -xzf message-v0.2.0-linux-amd64.tar.gz
-$ sudo install -m 0755 message /usr/local/bin/message
+$ sudo install -m 0755 message-v0.2.0-linux-amd64 /usr/local/bin/message
 ```
 
 ### 从源码安装

@@ -214,3 +214,13 @@ message ── Send ──► 404/timeout ──► 收集错误 ──► stder
 | 结构约束 | `ls internal` / `ls main.go` | 均不存在；`go doc .` 列出全部导出 API |
 
 > 本节记录结构调整后的自检结果；v0.1.0 的发布记录仍以 9.1 为准，v0.2.0 的 Release 验证见 9.3。
+
+### 9.3 v0.2.0（发布后）
+
+| 检查项 | 命令 / run | 结果 |
+| --- | --- | --- |
+| CI | push main 触发 run `49218768495` | success（cache 恢复告警为无害噪声：零依赖无 `go.sum`） |
+| Release | push tag `v0.2.0` 触发 run `49218773419` | success，6 个产物 + `checksums.txt` |
+| 产物完整性 | `gh release download v0.2.0 --repo taylor840326/message` 后 `shasum -a 256 -c checksums.txt` | 6 个文件全部 `OK` |
+| 版本注入 | `./message-v0.2.0-darwin-arm64 --version` | `message v0.2.0` |
+| 行为不变 | 发布二进制 `-dry-run`（企业微信/飞书双渠道渲染）；`-- sh -c 'exit 7'` | 渲染与 v0.1.0 一致；退出码 `7` |
