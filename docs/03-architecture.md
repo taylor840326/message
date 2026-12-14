@@ -202,7 +202,7 @@ message ── Send ──► 404/timeout ──► 收集错误 ──► stder
 | Release | push tag `v0.1.0` 触发的 Actions run | success，6 个产物 + checksums |
 | 产物完整性 | `gh release download && sha256sum -c checksums.txt` | 6 个文件全部 `OK` |
 
-### 9.2 结构调整（v0.1.0 之后，未新发 tag）
+### 9.2 结构调整 → v0.2.0
 
 | 检查项 | 命令 | 结果 |
 | --- | --- | --- |
@@ -213,4 +213,4 @@ message ── Send ──► 404/timeout ──► 收集错误 ──► stder
 | 外部可引用 | 临时模块 `replace` 到本仓库，编译并调用 `Execute/Report/SendAll/notify.ParseRobots` | 编译、运行均通过 |
 | 结构约束 | `ls internal` / `ls main.go` | 均不存在；`go doc .` 列出全部导出 API |
 
-> 本节记录的是结构调整后的自检结果；v0.1.0 的 Release 产物未重建，仍以 9.1 为准。
+> 本节记录结构调整后的自检结果；v0.1.0 的发布记录仍以 9.1 为准，v0.2.0 的 Release 验证见 9.3。

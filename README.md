@@ -31,7 +31,7 @@ $ MESSAGE_ROBOT=wecom:<key>,feishu:<token> message -- make -j8
 从 [Releases](https://github.com/taylor840326/message/releases) 下载对应平台压缩包，解压后放到 `PATH` 里：
 
 ```console
-$ tar -xzf message-v0.1.0-linux-amd64.tar.gz
+$ tar -xzf message-v0.2.0-linux-amd64.tar.gz
 $ sudo install -m 0755 message /usr/local/bin/message
 ```
 
@@ -180,11 +180,11 @@ $ make dist    # 交叉编译 6 个平台到 dist/
 打 tag 即触发 GitHub Actions 编译并创建 Release：
 
 ```console
-$ git tag v0.1.0
-$ git push origin v0.1.0
+$ git tag v0.2.0
+$ git push origin v0.2.0
 ```
 
-产物：`message-v0.1.0-{linux,darwin,windows}-{amd64,arm64}`（Windows 为 `.zip`，其余为 `.tar.gz`），附 `checksums.txt`。
+产物：`message-v0.2.0-{linux,darwin,windows}-{amd64,arm64}`（Windows 为 `.zip`，其余为 `.tar.gz`），附 `checksums.txt`。
 
 ## License
 
