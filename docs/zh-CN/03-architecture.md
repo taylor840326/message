@@ -402,7 +402,7 @@ message -file path            notify.SendFiles                    webhook
 | 文件 dry-run | `MESSAGE_ROBOT='wecom:demo,feishu:tok,dingtalk:tok:sec,slack:https://hooks.slack.com/services/T/B/S,discord:https://discord.com/api/webhooks/1/T' ./message-v0.5.0-darwin-arm64 -dry-run -file report.txt` | 企业微信/Discord 显示 `File: report.txt` + `Size: 6 bytes`；其余显示 `(unsupported)` 与原因；退出 `0`；未打印 secret |
 | 仅不支持渠道 | `MESSAGE_ROBOT='feishu:tok' ./message-v0.5.0-darwin-arm64 -dry-run -file report.txt` | 跳过并给出原因，退出 `1` |
 
-### 9.11 通过 `MESSAGE_ROBOT` 的 @ 提醒人（本地验证，尚未发布）
+### 9.11 通过 `MESSAGE_ROBOT` 的 @ 提醒人（v0.6.0 发布前本地验证）
 
 | 检查项 | 命令 / 运行 | 结果 |
 | --- | --- | --- |
@@ -411,3 +411,13 @@ message -file path            notify.SendFiles                    webhook
 | 提醒 dry-run | `MESSAGE_ROBOT='wecom@alice+13800138000:key,feishu@ou_xxx:tok,dingtalk@13800138000+u2:dt:sec,slack@U012AB3CD:https://hooks.slack.com/services/T/B/S,discord@123456789012345678:https://discord.com/api/webhooks/1/T' message -dry-run -- sh -c 'echo hi; exit 0'` | 每个渠道打印 `mentions: ...`；企业微信显示额外 `mention reminder` 预览；未打印 secret |
 | 非法目标 | `wecom@:abc`、`feishu@bad!id:tok`、`slack@alice:<url>`、`discord@notanid:<url>` | 解析阶段明确报错（单测也覆盖） |
 
+
+### 9.12 v0.6.0（发布验证）
+
+| 检查项 | 命令 / 运行 | 结果 |
+| --- | --- | --- |
+| CI | push main `807c4f9` 触发 run `49777922729` | success |
+| Release | push tag `v0.6.0` 触发 run `49777933582` | success，6 个产物 + `checksums.txt` |
+| 产物校验 | `gh release download v0.6.0 --repo taylor840326/message` 后 `shasum -a 256 -c checksums.txt` | 6 个文件全 `OK` |
+| 版本注入 | `./message-v0.6.0-darwin-arm64 -version` | `message v0.6.0` |
+| 提醒 dry-run 冒烟 | `MESSAGE_ROBOT='wecom@alice:key,feishu:tok,dingtalk@13800138000:tok:sec,slack@U012AB3CD:https://hooks.slack.com/services/T/B/S,discord@123456789012345678:https://discord.com/api/webhooks/1/T' ./message-v0.6.0-darwin-arm64 -dry-run -- sh -c 'echo release-check; exit 7'` | 4 个配置提醒的渠道打印 `mentions:` 行，企业微信显示提醒预览，未打印 secret，退出码 `7` |

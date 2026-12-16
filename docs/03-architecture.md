@@ -408,7 +408,7 @@ The same English-first policy applies here: new code comments and user-visible s
 | File dry-run | `MESSAGE_ROBOT='wecom:demo,feishu:tok,dingtalk:tok:sec,slack:https://hooks.slack.com/services/T/B/S,discord:https://discord.com/api/webhooks/1/T' ./message-v0.5.0-darwin-arm64 -dry-run -file report.txt` | WeCom/Discord show `File: report.txt` + `Size: 6 bytes`; others show `(unsupported)` with reason; exit `0`; no secret printed |
 | Unsupported-only | `MESSAGE_ROBOT='feishu:tok' ./message-v0.5.0-darwin-arm64 -dry-run -file report.txt` | skipped with reason, exit `1` |
 
-### 9.11 @-mention reminders through `MESSAGE_ROBOT` (local verification, not released yet)
+### 9.11 @-mention reminders through `MESSAGE_ROBOT` (local verification before v0.6.0)
 
 | Check | Command / run | Result |
 | --- | --- | --- |
@@ -417,3 +417,13 @@ The same English-first policy applies here: new code comments and user-visible s
 | Mention dry-run | `MESSAGE_ROBOT='wecom@alice+13800138000:key,feishu@ou_xxx:tok,dingtalk@13800138000+u2:dt:sec,slack@U012AB3CD:https://hooks.slack.com/services/T/B/S,discord@123456789012345678:https://discord.com/api/webhooks/1/T' message -dry-run -- sh -c 'echo hi; exit 0'` | each channel prints `mentions: ...`; WeCom shows the extra `mention reminder` preview; no secret printed |
 | Invalid targets | `wecom@:abc`, `feishu@bad!id:tok`, `slack@alice:<url>`, `discord@notanid:<url>` | rejected with explicit errors at parse time (also covered by unit tests) |
 
+
+### 9.12 v0.6.0 (release verification)
+
+| Check | Command / run | Result |
+| --- | --- | --- |
+| CI | push main `807c4f9` triggered run `49777922729` | success |
+| Release | push tag `v0.6.0` triggered run `49777933582` | success, 6 artifacts + `checksums.txt` |
+| Asset checksums | `gh release download v0.6.0 --repo taylor840326/message` then `shasum -a 256 -c checksums.txt` | all 6 files `OK` |
+| Version injection | `./message-v0.6.0-darwin-arm64 -version` | `message v0.6.0` |
+| Mention dry-run smoke | `MESSAGE_ROBOT='wecom@alice:key,feishu:tok,dingtalk@13800138000:tok:sec,slack@U012AB3CD:https://hooks.slack.com/services/T/B/S,discord@123456789012345678:https://discord.com/api/webhooks/1/T' ./message-v0.6.0-darwin-arm64 -dry-run -- sh -c 'echo release-check; exit 7'` | prints 4 `mentions:` lines for the configured channels, WeCom shows the reminder preview, no secret printed, exit `7` |
