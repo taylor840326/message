@@ -331,3 +331,13 @@ message（前台）：写 Job{running} → ExecuteWith → 更新 Job{completed|
 | 格式 / 静态检查 / 单测 | `make check` | 3 个包全绿（新增钉钉/Slack/Discord 协议、解析、脱敏、加签与 dry-run 测试） |
 | 交叉编译 | `GOOS=linux GOARCH=amd64 go build ./...` / `GOOS=windows GOARCH=amd64 go build ./...` | 通过（未新增平台相关代码） |
 | dry-run 渲染 | `MESSAGE_ROBOT=dingtalk:demo:sec,slack:https://hooks.slack.com/services/T/B/S,discord:https://discord.com/api/webhooks/1/T message -dry-run -- sh -c 'echo ok'` | 三个渠道均渲染纯文本，钉钉与 Slack 带 markdown 段，未打印 secret |
+
+### 9.8 v0.4.0（钉钉 / Slack / Discord 渠道）
+
+| 检查项 | 命令 / 运行 | 结果 |
+| --- | --- | --- |
+| CI | push main `6212ea5` 触发 run `49761955440` | success |
+| Release | push tag `v0.4.0` 触发 run `49761962787` | success，6 个产物 + `checksums.txt` |
+| 产物校验 | `gh release download v0.4.0 --repo taylor840326/message` 后 `shasum -a 256 -c checksums.txt` | 6 个文件全 `OK` |
+| 版本注入 | `./message-v0.4.0-darwin-arm64 -version` | `message v0.4.0` |
+| 新渠道渲染 | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=dingtalk:demo:sec,slack:https://hooks.slack.com/services/T/B/S,discord:https://discord.com/api/webhooks/1/T ./message-v0.4.0-darwin-arm64 -dry-run -- sh -c 'echo ok'` | 钉钉/Slack/Discord 纯文本及钉钉/Slack markdown 均渲染，未打印 secret |

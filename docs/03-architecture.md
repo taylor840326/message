@@ -337,3 +337,13 @@ The same English-first policy applies here: new code comments and user-visible s
 | Format / static analysis / unit tests | `make check` | all 3 packages pass (new DingTalk/Slack/Discord protocol, parse, redaction, signing and dry-run tests) |
 | Cross-compile | `GOOS=linux GOARCH=amd64 go build ./...` / `GOOS=windows GOARCH=amd64 go build ./...` | pass (no platform-specific code added) |
 | Draft rendering | `MESSAGE_ROBOT=dingtalk:demo:sec,slack:https://hooks.slack.com/services/T/B/S,discord:https://discord.com/api/webhooks/1/T message -dry-run -- sh -c 'echo ok'` | renders plain text for all three, markdown sections for DingTalk and Slack, no secret printed |
+
+### 9.8 v0.4.0 (DingTalk / Slack / Discord channels)
+
+| Check | Command / run | Result |
+| --- | --- | --- |
+| CI | push main `6212ea5` triggered run `49761955440` | success |
+| Release | push tag `v0.4.0` triggered run `49761962787` | success, 6 artifacts + `checksums.txt` |
+| Asset checksums | `gh release download v0.4.0 --repo taylor840326/message` then `shasum -a 256 -c checksums.txt` | all 6 files `OK` |
+| Version injection | `./message-v0.4.0-darwin-arm64 -version` | `message v0.4.0` |
+| New-channel rendering | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=dingtalk:demo:sec,slack:https://hooks.slack.com/services/T/B/S,discord:https://discord.com/api/webhooks/1/T ./message-v0.4.0-darwin-arm64 -dry-run -- sh -c 'echo ok'` | DingTalk/Slack/Discord plain text plus DingTalk and Slack markdown rendered; no secret printed |
