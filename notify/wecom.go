@@ -20,6 +20,15 @@ type wecomPayload struct {
 	} `json:"markdown"`
 }
 
+type wecomTextPayload struct {
+	MsgType string `json:"msgtype"`
+	Text    struct {
+		Content             string   `json:"content"`
+		MentionedList       []string `json:"mentioned_list,omitempty"`
+		MentionedMobileList []string `json:"mentioned_mobile_list,omitempty"`
+	} `json:"text"`
+}
+
 type wecomFilePayload struct {
 	MsgType string `json:"msgtype"`
 	File    struct {
@@ -53,7 +62,44 @@ func (e Endpoint) sendWeCom(ctx context.Context, m Message) error {
 	if err != nil {
 		return err
 	}
-	return wecomCheck(status, respBody, "WeCom")
+	if err := wecomCheck(status, respBody, "WeCom"); err != nil {
+		return err
+	}
+	if len(e.Mentions) == 0 {
+		return nil
+	}
+	return e.sendWeComMentions(ctx, m)
+}
+
+// sendWeComMentions sends a short text message after the markdown report.
+// WeCom group-robot markdown messages have no mention fields, so a separate
+// text message with mentioned_list / mentioned_mobile_list is required.
+func (e Endpoint) sendWeComMentions(ctx context.Context, m Message) error {
+	var p wecomTextPayload
+	p.MsgType = "text"
+	p.Text.Content = "Reminder: " + limit(m.Title(), 200)
+	for _, target := range e.Mentions {
+		switch {
+		case strings.EqualFold(target, "all"):
+			p.Text.MentionedList = append(p.Text.MentionedList, "@all")
+		case isChineseMobile(target):
+			p.Text.MentionedMobileList = append(p.Text.MentionedMobileList, target)
+		default:
+			p.Text.MentionedList = append(p.Text.MentionedList, target)
+		}
+	}
+	body, err := json.Marshal(p)
+	if err != nil {
+		return fmt.Errorf("encoding the WeCom mention payload failed: %w", err)
+	}
+	status, respBody, err := postJSON(ctx, e.webhookURL(), body)
+	if err != nil {
+		return err
+	}
+	if err := wecomCheck(status, respBody, "WeCom"); err != nil {
+		return fmt.Errorf("sending the WeCom mention reminder failed: %w", err)
+	}
+	return nil
 }
 
 func wecomCheck(status int, respBody []byte, prefix string) error {

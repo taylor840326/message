@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Kind identifies a chat-robot vendor.
@@ -69,6 +70,10 @@ type Endpoint struct {
 	Kind Kind
 	// Key is the robot key/token, or a full webhook URL.
 	Key string
+	// Mentions is the platform-specific list of people to notify. Empty means
+	// no mention; "all" means everyone the platform can reach (see the docs
+	// for each channel's target format).
+	Mentions []string
 }
 
 // Redacted returns a log-safe representation; secrets never leak into output.
@@ -220,6 +225,12 @@ func (m Message) Text() string {
 //	{"wecom":"<key>","feishu":"<token>"}
 //	https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>
 //
+// A channel prefix may carry a reminder list: <channel>@<target>[+<target>] .
+// For example wecom@alice+bob:<key>, feishu@ou_xxx:<token>,
+// dingtalk@13800138000:<token>:<secret>, slack@U012AB3CD:<url> and
+// discord@123456789012345678:<url>. The same extended prefix works as a JSON
+// key, e.g. {"wecom@alice":"<key>"}.
+//
 // A bare token without a channel prefix is rejected on purpose: guessing the
 // vendor would silently deliver to the wrong robot.
 func ParseRobots(raw string) ([]Endpoint, error) {
@@ -229,7 +240,7 @@ func ParseRobots(raw string) ([]Endpoint, error) {
 	}
 
 	var out []Endpoint
-	add := func(kind Kind, value string) error {
+	add := func(kind Kind, value string, mentions []string) error {
 		value = strings.TrimSpace(value)
 		if value == "" {
 			return fmt.Errorf("empty key/token for %s", kindName(kind))
@@ -237,12 +248,17 @@ func ParseRobots(raw string) ([]Endpoint, error) {
 		if (kind == KindSlack || kind == KindDiscord) && !strings.HasPrefix(value, "http://") && !strings.HasPrefix(value, "https://") {
 			return fmt.Errorf("%s requires a full webhook URL", kindName(kind))
 		}
-		for _, e := range out {
-			if e.Kind == kind && strings.EqualFold(e.Key, value) {
+		for i := range out {
+			if out[i].Kind == kind && strings.EqualFold(out[i].Key, value) {
+				for _, mention := range mentions {
+					if !containsString(out[i].Mentions, mention) {
+						out[i].Mentions = append(out[i].Mentions, mention)
+					}
+				}
 				return nil
 			}
 		}
-		out = append(out, Endpoint{Kind: kind, Key: value})
+		out = append(out, Endpoint{Kind: kind, Key: value, Mentions: append([]string(nil), mentions...)})
 		return nil
 	}
 
@@ -257,11 +273,11 @@ func ParseRobots(raw string) ([]Endpoint, error) {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			kind, ok := normalizeKind(k)
-			if !ok {
-				return nil, fmt.Errorf("unknown channel %q in MESSAGE_ROBOT (supported: wecom / feishu / dingtalk / slack / discord)", k)
+			kind, mentions, err := parseChannelPrefix(k)
+			if err != nil {
+				return nil, err
 			}
-			if err := add(kind, m[k]); err != nil {
+			if err := add(kind, m[k], mentions); err != nil {
 				return nil, err
 			}
 		}
@@ -275,8 +291,17 @@ func ParseRobots(raw string) ([]Endpoint, error) {
 		}
 		sep := strings.IndexFunc(part, func(r rune) bool { return r == ':' || r == '=' })
 		if sep > 0 {
-			if kind, ok := normalizeKind(part[:sep]); ok {
-				if err := add(kind, part[sep+1:]); err != nil {
+			prefix := part[:sep]
+			base := prefix
+			if i := strings.IndexByte(prefix, '@'); i >= 0 {
+				base = prefix[:i]
+			}
+			if _, ok := normalizeKind(base); ok {
+				kind, mentions, err := parseChannelPrefix(prefix)
+				if err != nil {
+					return nil, err
+				}
+				if err := add(kind, part[sep+1:], mentions); err != nil {
 					return nil, err
 				}
 				continue
@@ -287,17 +312,147 @@ func ParseRobots(raw string) ([]Endpoint, error) {
 			if !ok {
 				return nil, fmt.Errorf("cannot tell the robot kind from URL: %s", redactURL(part))
 			}
-			if err := add(kind, part); err != nil {
+			if err := add(kind, part, nil); err != nil {
 				return nil, err
 			}
 			continue
 		}
 		if sep <= 0 || sep == len(part)-1 {
-			return nil, fmt.Errorf("unrecognised config fragment %q; use <channel>:<key> (wecom / feishu / dingtalk / slack / discord)", part)
+			return nil, fmt.Errorf("unrecognised config fragment %q; use <channel>[:@<targets>]:<key> (wecom / feishu / dingtalk / slack / discord)", part)
 		}
 		return nil, fmt.Errorf("unknown channel %q in MESSAGE_ROBOT (supported: wecom / feishu / dingtalk / slack / discord)", part[:sep])
 	}
 	return out, nil
+}
+
+// parseChannelPrefix parses "wecom" or "wecom@alice+bob" into the channel kind
+// and its validated mention targets.
+func parseChannelPrefix(prefix string) (Kind, []string, error) {
+	name, rawMentions, hasMentions := strings.Cut(prefix, "@")
+	kind, ok := normalizeKind(name)
+	if !ok {
+		return "", nil, fmt.Errorf("unknown channel %q in MESSAGE_ROBOT (supported: wecom / feishu / dingtalk / slack / discord)", name)
+	}
+	if !hasMentions {
+		return kind, nil, nil
+	}
+	if rawMentions == "" {
+		return "", nil, fmt.Errorf("empty mention list for %s", kindName(kind))
+	}
+	var mentions []string
+	for _, raw := range strings.Split(rawMentions, "+") {
+		target := strings.TrimSpace(raw)
+		if target == "" {
+			return "", nil, fmt.Errorf("empty mention target for %s", kindName(kind))
+		}
+		normalized, err := normalizeMentionTarget(kind, target)
+		if err != nil {
+			return "", nil, err
+		}
+		if !containsString(mentions, normalized) {
+			mentions = append(mentions, normalized)
+		}
+	}
+	return kind, mentions, nil
+}
+
+func normalizeMentionTarget(kind Kind, target string) (string, error) {
+	for _, r := range target {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", fmt.Errorf("invalid %s mention target %q: whitespace and control characters are not allowed", kindName(kind), target)
+		}
+	}
+	switch kind {
+	case KindWeCom, KindDingTalk:
+		if strings.EqualFold(target, "all") {
+			return "all", nil
+		}
+		return target, nil
+	case KindFeishu:
+		if strings.EqualFold(target, "all") {
+			return "all", nil
+		}
+		if !isSimpleToken(target) {
+			return "", fmt.Errorf("invalid Feishu mention target %q: use an open_id/user_id containing letters, digits, '_' or '-' (or all)", target)
+		}
+		return target, nil
+	case KindSlack:
+		lower := strings.ToLower(target)
+		switch lower {
+		case "all", "here", "channel", "everyone":
+			return lower, nil
+		}
+		if !isSlackID(target) {
+			return "", fmt.Errorf("invalid Slack mention target %q: use a user ID like U012AB3CD, or here / channel / everyone / all", target)
+		}
+		return target, nil
+	case KindDiscord:
+		lower := strings.ToLower(target)
+		switch lower {
+		case "all", "here", "everyone":
+			return lower, nil
+		}
+		if strings.HasPrefix(target, "&") {
+			if !isDigits(target[1:]) {
+				return "", fmt.Errorf("invalid Discord mention target %q: role IDs look like &123456789012345678", target)
+			}
+			return target, nil
+		}
+		if !isDigits(target) {
+			return "", fmt.Errorf("invalid Discord mention target %q: use a numeric user ID, &roleID, or here / everyone / all", target)
+		}
+		return target, nil
+	}
+	return target, nil
+}
+
+func containsString(values []string, want string) bool {
+	for _, v := range values {
+		if v == want {
+			return true
+		}
+	}
+	return false
+}
+
+func isSimpleToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z') && !(r >= 'A' && r <= 'Z') && !(r >= '0' && r <= '9') && r != '_' && r != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSlackID(s string) bool {
+	if s == "" || !(s[0] >= 'A' && s[0] <= 'Z') {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= 'A' && r <= 'Z') && !(r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isChineseMobile(s string) bool {
+	return len(s) == 11 && s[0] == '1' && s[1] >= '3' && s[1] <= '9' && isDigits(s)
 }
 
 func splitParts(s string) []string {

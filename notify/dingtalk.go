@@ -18,6 +18,51 @@ type dingTalkResponse struct {
 	ErrMsg  string `json:"errmsg"`
 }
 
+type dingTalkAt struct {
+	AtMobiles []string `json:"atMobiles,omitempty"`
+	AtUserIds []string `json:"atUserIds,omitempty"`
+	IsAtAll   bool     `json:"isAtAll,omitempty"`
+}
+
+type dingTalkPayload struct {
+	MsgType  string `json:"msgtype"`
+	Markdown struct {
+		Title string `json:"title"`
+		Text  string `json:"text"`
+	} `json:"markdown"`
+	At *dingTalkAt `json:"at,omitempty"`
+}
+
+func dingTalkMentionAt(mentions []string) *dingTalkAt {
+	if len(mentions) == 0 {
+		return nil
+	}
+	at := &dingTalkAt{}
+	for _, target := range mentions {
+		switch {
+		case strings.EqualFold(target, "all"):
+			at.IsAtAll = true
+		case isChineseMobile(target):
+			at.AtMobiles = append(at.AtMobiles, target)
+		default:
+			at.AtUserIds = append(at.AtUserIds, target)
+		}
+	}
+	return at
+}
+
+func dingTalkMentionText(mentions []string) string {
+	parts := make([]string, 0, len(mentions))
+	for _, target := range mentions {
+		if strings.EqualFold(target, "all") {
+			parts = append(parts, "@all")
+			continue
+		}
+		parts = append(parts, "@"+target)
+	}
+	return strings.Join(parts, " ")
+}
+
 // dingTalkTarget splits a DingTalk endpoint key into the webhook URL and the
 // optional signing secret.
 //
@@ -72,15 +117,13 @@ func (e Endpoint) sendDingTalk(ctx context.Context, m Message) error {
 		return err
 	}
 
-	p := struct {
-		MsgType  string `json:"msgtype"`
-		Markdown struct {
-			Title string `json:"title"`
-			Text  string `json:"text"`
-		} `json:"markdown"`
-	}{MsgType: "markdown"}
+	p := dingTalkPayload{MsgType: "markdown"}
 	p.Markdown.Title = limit(m.Title(), 64)
 	p.Markdown.Text = m.Markdown()
+	if len(e.Mentions) > 0 {
+		p.Markdown.Text += "\n\n" + dingTalkMentionText(e.Mentions)
+		p.At = dingTalkMentionAt(e.Mentions)
+	}
 
 	body, err := json.Marshal(p)
 	if err != nil {

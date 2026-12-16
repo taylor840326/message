@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -82,6 +83,12 @@ func PrintDryRun(w io.Writer, endpoints []notify.Endpoint, msg notify.Message) {
 			fmt.Fprintln(w)
 		}
 		fmt.Fprintf(w, "===== %s plain text =====\n%s\n", ep.Name(), msg.Text())
+		if len(ep.Mentions) > 0 {
+			fmt.Fprintf(w, "mentions: %s\n", joinMentions(ep.Mentions))
+			if ep.Kind == notify.KindWeCom {
+				fmt.Fprintf(w, "----- %s mention reminder -----\nReminder: %s\n", ep.Name(), msg.Title())
+			}
+		}
 		switch ep.Kind {
 		case notify.KindWeCom, notify.KindFeishu, notify.KindDingTalk:
 			fmt.Fprintf(w, "\n----- %s markdown -----\n%s\n", ep.Name(), msg.Markdown())
@@ -89,6 +96,10 @@ func PrintDryRun(w io.Writer, endpoints []notify.Endpoint, msg notify.Message) {
 			fmt.Fprintf(w, "\n----- %s markdown -----\n%s\n", ep.Name(), msg.SlackMarkdown())
 		}
 	}
+}
+
+func joinMentions(mentions []string) string {
+	return strings.Join(mentions, ", ")
 }
 
 // PrintFileDryRun writes what `message -file -dry-run` would do for every

@@ -104,6 +104,17 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 - **不接管 shell 语义**：不解析管道、重定向、通配符——那是 shell 的事，`message` 只接收已经展开的 argv。
 - **不做基于 Bot token / 云盘的文件发送**：文件上传只使用现有 Webhook 的能力；飞书/钉钉/Slack 需要 bot token、媒体凭证或云盘 API 的文件发送不在范围内，目录、压缩包与多文件也不在范围内。
 
+### 2.5 补充需求：通过 `MESSAGE_ROBOT` 增加 @ 提醒人（本轮）
+
+| # | 补充需求 | 解读 | 验收点 |
+| --- | --- | --- | --- |
+| R16 | 不增加新参数，在 `MESSAGE_ROBOT` 上增加 @ 提醒人功能 | 每个渠道前缀支持 `<channel>@<target>[+<target>]`（JSON 键同样支持）；目标：企业微信 userid、中国手机号或 `all`；飞书 `open_id`/`user_id` 或 `all`；钉钉手机号、userId 或 `all`；Slack 用户 ID 或 `here`/`channel`/`everyone`/`all`；Discord 纯数字用户 ID、`&roleID` 或 `here`/`everyone`/`all`。提醒仅随命令完成通知发送（前台与 `-d`），`-file` 不使用。各渠道发送方式：企业微信在 markdown 报告后另发一条短 `text` 消息携带 `mentioned_list` / `mentioned_mobile_list`；飞书在卡片正文与文本回退前加 `<at>` 标签；钉钉设置 `at` 对象并在 markdown 中加 `@target`；Slack 前置 `<@ID>` / `<!here>` / `<!channel>`；Discord 增加顶层 `content` 与 `allowed_mentions` | `MESSAGE_ROBOT='wecom@alice+13800138000:<key>'` 可解析且 `-dry-run` 打印提醒列表；非法目标（空列表、空白、非法 Slack/Discord ID）在解析时报错；五渠道 payload 均有 httptest 单测 |
+
+约束：
+
+- **复用 `MESSAGE_ROBOT`**：不新增命令行参数或凭证变量；扩展前缀仍保持纯出站；
+- **零第三方依赖**：只用标准库（不引入提醒库）。
+
 ## 5. 验收标准
 
 以下每一项都在本仓库的对应位置可复核（`docs/03-architecture.md` 的「验证记录」一节给了命令与结果）：
@@ -128,3 +139,6 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 - [x] 后台任务日志包含命令输出与英文 dry-run 渲染；`-d` 继承 `-dry-run`、`-quiet`、`-timeout` 与 `MESSAGE_BODY`
 - [ ] `message -file <path>` 可向企业微信、Discord 上传文件，飞书/钉钉/Slack 跳过并打印明确错误，退出码遵循 R15
 - [ ] `-file -dry-run` 为支持渠道打印文件名/大小、为其他渠道打印不支持原因，不产生网络请求、不泄露凭证
+- [ ] `MESSAGE_ROBOT='wecom@alice+13800138000:<key>'` 及飞书/钉钉/Slack/Discord 的等价前缀可解析出提醒目标，`-dry-run` 会列出
+- [ ] 非法提醒目标在解析 `MESSAGE_ROBOT` 时报错
+- [ ] 各渠道提醒 payload（企业微信额外 text、飞书 `<at>`、钉钉 `at`、Slack mention token、Discord `content` + `allowed_mentions`）均有单测覆盖

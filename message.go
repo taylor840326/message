@@ -69,6 +69,16 @@ Environment:
                     {"wecom":"<key>","feishu":"<token>"}
                     https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>
                     dingtalk:<access-token>[:<sign-secret>]  (and full webhook URLs)
+                  Add a reminder list to a channel with @<target>[+<target>]:
+                    wecom@alice+13800138000:<key>
+                    feishu@ou_xxx:<token>
+                    dingtalk@13800138000:<token>:<secret>
+                    slack@U012AB3CD:<webhook-url>
+                    discord@123456789012345678:<webhook-url>
+                    {"wecom@alice":"<key>"}
+                  Targets: WeCom userid or mobile (or all); Feishu open_id/user_id
+                  (or all); DingTalk mobile, userId (or all); Slack user ID,
+                  here/channel/everyone/all; Discord user ID, &roleID, here/everyone/all.
   MESSAGE_BODY    extra note; the line is left empty when unset
   MESSAGE_STATE_DIR
                   directory for job records and background logs
@@ -76,6 +86,7 @@ Environment:
 
 Examples:
   MESSAGE_ROBOT=wecom:abc,feishu:def message -- make -j8
+  MESSAGE_ROBOT=wecom@alice+13800138000:abc message -- ./deploy.sh prod
   MESSAGE_BODY="nightly build" MESSAGE_ROBOT=... message -- ./deploy.sh prod
   MESSAGE_ROBOT=... message -d -- ./nightly.sh
   MESSAGE_ROBOT=... message -file ./report.pdf

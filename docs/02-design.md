@@ -367,3 +367,26 @@ The matrix is deliberately encoded in `Endpoint.SupportsFile()` / `FileSupportEr
 - **Separate `SendFile` path** instead of overloading `Send(ctx, Message)`: message delivery and file upload are different protocols (multipart vs JSON) and different exit semantics (file mode has no wrapped command). Sharing `Endpoint`, `File` and the concurrent `SendFiles` pattern keeps both paths simple.
 - **WeCom pre-upload size check** avoids sending an upload the API would reject anyway and gives a clear `20 MiB` message; Discord relies on the server's response and surfaces its JSON error.
 - **No directory/archive handling**: the user passes the exact file; packaging is the caller's job.
+
+## 14. @-mention reminders (R16)
+
+### 14.1 Syntax and parsing
+
+- Each channel prefix may carry a reminder list: `<channel>@<target>[+<target>]` before the `:` or `=` separator, for example `wecom@alice+13800138000:<key>`, `feishu@ou_xxx:<token>`, `dingtalk@13800138000:<token>:<secret>`, `slack@U012AB3CD:<url>`, `discord@123456789012345678:<url>`, or JSON `{"wecom@alice":"<key>"}`. `Endpoint.Mentions []string` stores the normalized targets.
+- Parsing splits the prefix on the first `@` and the targets on `+`; duplicates are removed within an endpoint, and multiple fragments for the same channel+key merge and de-duplicate their mention lists.
+- Target validation: WeCom/DingTalk accept `all` or any non-empty token without whitespace/control characters (WeCom Chinese 11-digit mobile numbers go to `mentioned_mobile_list`); Feishu accepts `all` or `[A-Za-z0-9_-]+` (open_id/user_id); Slack accepts `all`/`here`/`channel`/`everyone` or a user ID matching `^[A-Z][A-Z0-9]*$`; Discord accepts `all`/`here`/`everyone`, a numeric user ID, or `&` followed by a numeric role ID. Invalid targets reject the whole `MESSAGE_ROBOT` value.
+- `all` normalizes to `all`; each channel sender maps it to its own all-notification form.
+
+### 14.2 Per-channel rendering
+
+| Channel | Payload change |
+| --- | --- |
+| WeCom | Markdown message first; when mentions are configured, a second `msgtype=text` message is posted with `Reminder: <title>` in `content`, user IDs/`@all` in `mentioned_list`, and Chinese mobile numbers in `mentioned_mobile_list`. |
+| Feishu | Card `lark_md` body is prefixed with `<at id=target></at>` (`all` → `<at id=all></at>`); the text fallback is prefixed with `<at user_id="target">name</at>` (`all` displays `All`). |
+| DingTalk | Markdown `text` gets a trailing `\n\n@target @all` line, and the payload's top-level `at` object carries `atMobiles`, `atUserIds`, `isAtAll`. |
+| Slack | The message text is prefixed with mention tokens (`all`/`channel` → `<!channel>`, `here`/`everyone` → `<!here>`/`<!everyone>`, user ID → `<@ID>`) and truncated with `limit(..., 3900)`. |
+| Discord | Top-level `content` gets `<@ID>`, `<@&role>`, `@here` or `@everyone`; `allowed_mentions` restricts parsing to the configured users/roles/`everyone`; embeds are unchanged. |
+
+- Mentions are applied only to command-completion notifications, including `-d` background jobs; `-file` ignores them.
+- `-dry-run` prints a `mentions: a, b` line per endpoint and, for WeCom, a preview of the extra reminder text; no network requests are made and no secret is printed.
+- Trade-offs: reusing the prefix keeps configuration and the zero-dependency rule; WeCom needs a second message because its markdown payload has no mention fields (if the markdown succeeds but the reminder text fails, the channel reports failure); Discord uses `content` because mentions inside embeds do not notify; target validation is intentionally strict for Slack/Discord to catch usernames pasted where IDs are required.

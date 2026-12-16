@@ -60,6 +60,7 @@ message/
 │   ├── discord.go               # Discord embed 频道 Webhook + multipart 文件上传
 │   ├── file.go                  # File、Endpoint.SendFile/SupportsFile/FileSupportError
 │   ├── file_test.go             # 文件上传协议/校验测试
+│   ├── mentions_test.go         # @ 提醒解析/payload 测试
 │   └── notify_test.go           # 五渠道 httptest 协议测试
 ├── go.mod                       # module github.com/taylor840326/message，go 1.22，零依赖
 ├── docs/                        # 英文主文档（本页的中文镜像在 docs/zh-CN/）
@@ -94,8 +95,9 @@ type Kind string                    // "wecom" | "feishu" | "dingtalk" | "slack"
 const (KindWeCom, KindFeishu, KindDingTalk, KindSlack, KindDiscord)
 
 type Endpoint struct {              // 一个已配置的机器人
-	Kind Kind
-	Key  string                     // 机器人 key/token，或整条 webhook URL
+	Kind     Kind
+	Key      string   // 机器人 key/token，或整条 webhook URL
+	Mentions []string // 来自 `<channel>@a+b:` 前缀的可选提醒目标
 }
 
 type File struct {                  // 要上传的本地文件
@@ -122,6 +124,7 @@ type Message struct {               // 一次命令执行的完整结果
 
 - `Result` 与 `notify.Message` 的边界：`Result` 是「执行事实」，`Message` 是「渲染输入」；`Report(res, note)` 做一次显式转换，避免两个包互相 import；
 - `Endpoint.Key` 保存裸 key/token、`token:secret`（钉钉）或完整 webhook URL，由 `webhookURL()` 归一；钉钉加签在其发送器内处理，Slack/Discord 在解析时就要求完整 URL；
+- `Endpoint.Mentions` 保存从 `<channel>@<target>[+<target>]:<value>`（或 JSON 键形式）解析并归一化的提醒目标；`ParseRobots` 通过 `normalizeMentionTarget` 按渠道校验目标、拒绝非法值，并对同一渠道+key 的重复片段合并去重提醒列表；
 - `Message` 是不可变的 DTO：`Send` 只读，所有渲染方法（Text/Markdown/CardBody 以及 SlackMarkdown/discordEmbed）都由同一个 `fields()` 派生，保证所有渠道与 dry-run 看到的是同一份事实。
 - `File` 是文件上传的对应模型：`Path` 必填，`Name` 缺省取 `filepath.Base(Path)`，`Size` 在 `os.Stat` 校验普通文件时填充。`SupportsFile()` 仅对企业微信与 Discord 为 true；`FileSupportError()` 给其他渠道返回明确原因，`SendFile` 对不支持的端点直接拒绝、不发请求。
 
@@ -243,6 +246,7 @@ message -file path            notify.SendFiles                    webhook
 | GitHub Actions 凭证 | workflow 被滥用改写发布 | `ci.yml` 只读权限；`release.yml` 只给 `contents: write`，且仅 tag 触发 |
 | 供应链 | 依赖投毒 | 运行时零第三方依赖；CI 只使用官方 action（`actions/*`）与 `softprops/action-gh-release` |
 | 误发到错误机器人 | 裸 token 被猜成另一渠道 | 解析器拒绝无渠道前缀的 token（设计 D9） |
+| @ 目标填错 | 把用户名当 ID/手机号粘贴，或格式错误导致提醒无人收到 | 解析阶段按渠道校验目标（Slack/Discord ID 形式、拒绝空值与空白）；`MESSAGE_ROBOT` 非法时报错并跳过推送 |
 | 任务记录与后台日志 | 命令行、输出与通知内容落盘 | 状态目录 `0700`、文件 `0600`；token 只存在于 `MESSAGE_ROBOT`，不会写入任务记录或日志（dry-run 渲染的内容本身不含 token） |
 | 上传文件内容 | 文件内容或 Webhook URL 误入日志/输出 | `-dry-run` 只打印文件名与大小、不打印内容；上传错误/跳过行经 `Endpoint.Redacted()`；只读取显式 `-file` 路径 |
 
@@ -288,6 +292,8 @@ message -file path            notify.SendFiles                    webhook
 新增 CLI 选项：`message.Main` 里 `fs.Bool/Duration`（`cmd/message` 只接线，不放 flag），注意保持「解析到第一个非选项参数即停止」的行为（设计 D11）。
 
 新增任务字段：在 `jobs.go` 的 `Job` 加字段，并（若需在 `-status` 展示）同步 `message.go` 的格式化输出；`-ps` 保持固定表头。平台相关进程/后台原语放在带 build tag 的 `proc_<os>.go` / `daemon_<os>.go`，新增平台需要实现 `ProcessAlive` 与 `daemonSysProcAttr`。
+
+新增渠道的 @ 提醒支持：在 `notify.go` 的 `normalizeMentionTarget` 扩展其目标格式；在对应 `send<X>` payload 中渲染提醒（飞书/钉钉前置或内联；Slack/Discord 按需加 content 与 allowed_mentions）；并在 `notify/mentions_test.go` 补该渠道 case。
 
 ## 9. 验证记录
 
@@ -395,3 +401,13 @@ message -file path            notify.SendFiles                    webhook
 | 版本注入 | `./message-v0.5.0-darwin-arm64 -version` | `message v0.5.0` |
 | 文件 dry-run | `MESSAGE_ROBOT='wecom:demo,feishu:tok,dingtalk:tok:sec,slack:https://hooks.slack.com/services/T/B/S,discord:https://discord.com/api/webhooks/1/T' ./message-v0.5.0-darwin-arm64 -dry-run -file report.txt` | 企业微信/Discord 显示 `File: report.txt` + `Size: 6 bytes`；其余显示 `(unsupported)` 与原因；退出 `0`；未打印 secret |
 | 仅不支持渠道 | `MESSAGE_ROBOT='feishu:tok' ./message-v0.5.0-darwin-arm64 -dry-run -file report.txt` | 跳过并给出原因，退出 `1` |
+
+### 9.11 通过 `MESSAGE_ROBOT` 的 @ 提醒人（本地验证，尚未发布）
+
+| 检查项 | 命令 / 运行 | 结果 |
+| --- | --- | --- |
+| 格式 / vet / 单测 / race | `go test ./... && go vet ./... && go test -race ./... && gofmt -l .` | 3 个包全通过（含 `notify/mentions_test.go` 的解析/校验/payload 与 dry-run 提醒渲染测试） |
+| 交叉编译 | `GOOS=linux go build ./...` / `GOOS=windows go build ./...` | 通过 |
+| 提醒 dry-run | `MESSAGE_ROBOT='wecom@alice+13800138000:key,feishu@ou_xxx:tok,dingtalk@13800138000+u2:dt:sec,slack@U012AB3CD:https://hooks.slack.com/services/T/B/S,discord@123456789012345678:https://discord.com/api/webhooks/1/T' message -dry-run -- sh -c 'echo hi; exit 0'` | 每个渠道打印 `mentions: ...`；企业微信显示额外 `mention reminder` 预览；未打印 secret |
+| 非法目标 | `wecom@:abc`、`feishu@bad!id:tok`、`slack@alice:<url>`、`discord@notanid:<url>` | 解析阶段明确报错（单测也覆盖） |
+

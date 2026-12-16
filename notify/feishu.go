@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 type feishuResponse struct {
@@ -30,12 +31,20 @@ func (r feishuResponse) describe() string {
 // feishuCard builds an interactive card; Feishu renders it much better than a
 // plain text message, especially the colored header for failures.
 func (m Message) feishuCard() map[string]any {
+	return m.feishuCardFor(nil)
+}
+
+func (m Message) feishuCardFor(mentions []string) map[string]any {
 	template := "green"
 	switch {
 	case m.Signal != "" && !m.Succeeded():
 		template = "orange"
 	case !m.Succeeded():
 		template = "red"
+	}
+	content := m.CardBody()
+	if prefix := feishuCardMentions(mentions); prefix != "" {
+		content = prefix + "\n" + content
 	}
 	return map[string]any{
 		"config": map[string]any{"wide_screen_mode": true},
@@ -49,16 +58,42 @@ func (m Message) feishuCard() map[string]any {
 		"elements": []any{
 			map[string]any{
 				"tag":  "div",
-				"text": map[string]any{"tag": "lark_md", "content": m.CardBody()},
+				"text": map[string]any{"tag": "lark_md", "content": content},
 			},
 		},
 	}
 }
 
+func feishuCardMentions(mentions []string) string {
+	var tags []string
+	for _, target := range mentions {
+		id := target
+		if strings.EqualFold(id, "all") {
+			id = "all"
+		}
+		tags = append(tags, "<at id="+id+"></at>")
+	}
+	return strings.Join(tags, " ")
+}
+
+func feishuTextMentions(mentions []string) string {
+	var tags []string
+	for _, target := range mentions {
+		id := target
+		name := target
+		if strings.EqualFold(id, "all") {
+			id = "all"
+			name = "All"
+		}
+		tags = append(tags, `<at user_id="`+id+`">`+name+`</at>`)
+	}
+	return strings.Join(tags, " ")
+}
+
 func (e Endpoint) sendFeishu(ctx context.Context, m Message) error {
 	cardBody, err := json.Marshal(map[string]any{
 		"msg_type": "interactive",
-		"card":     m.feishuCard(),
+		"card":     m.feishuCardFor(e.Mentions),
 	})
 	if err != nil {
 		return fmt.Errorf("encoding the Feishu card payload failed: %w", err)
@@ -75,9 +110,13 @@ func (e Endpoint) sendFeishu(ctx context.Context, m Message) error {
 
 	// A custom-bot app that has card messages switched off rejects the card but
 	// still accepts plain text, so fall back rather than losing the report.
+	text := m.Text()
+	if prefix := feishuTextMentions(e.Mentions); prefix != "" {
+		text = prefix + "\n" + text
+	}
 	textBody, merr := json.Marshal(map[string]any{
 		"msg_type": "text",
-		"content":  map[string]string{"text": m.Text()},
+		"content":  map[string]string{"text": text},
 	})
 	if merr != nil {
 		return fmt.Errorf("encoding the Feishu text payload failed: %w", merr)

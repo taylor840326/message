@@ -27,6 +27,47 @@ type discordErrorResponse struct {
 	Message string `json:"message"`
 }
 
+type discordAllowedMentions struct {
+	Parse []string `json:"parse,omitempty"`
+	Users []string `json:"users,omitempty"`
+	Roles []string `json:"roles,omitempty"`
+}
+
+func discordMentionContent(mentions []string) (string, *discordAllowedMentions) {
+	if len(mentions) == 0 {
+		return "", nil
+	}
+	var tokens []string
+	allowed := &discordAllowedMentions{}
+	for _, target := range mentions {
+		switch {
+		case strings.EqualFold(target, "all"), strings.EqualFold(target, "everyone"):
+			tokens = append(tokens, "@everyone")
+			allowed.Parse = appendUnique(allowed.Parse, "everyone")
+		case strings.EqualFold(target, "here"):
+			tokens = append(tokens, "@here")
+			allowed.Parse = appendUnique(allowed.Parse, "everyone")
+		case strings.HasPrefix(target, "&"):
+			id := strings.TrimPrefix(target, "&")
+			tokens = append(tokens, "<@&"+id+">")
+			allowed.Roles = appendUnique(allowed.Roles, id)
+		default:
+			tokens = append(tokens, "<@"+target+">")
+			allowed.Users = appendUnique(allowed.Users, target)
+		}
+	}
+	return strings.Join(tokens, " "), allowed
+}
+
+func appendUnique(values []string, want string) []string {
+	for _, v := range values {
+		if v == want {
+			return values
+		}
+	}
+	return append(values, want)
+}
+
 func (m Message) discordEmbed() discordEmbed {
 	color := 0x2ECC71 // green
 	switch {
@@ -69,7 +110,12 @@ func discordCheck(status int, respBody []byte) error {
 }
 
 func (e Endpoint) sendDiscord(ctx context.Context, m Message) error {
-	body, err := json.Marshal(map[string]any{"embeds": []discordEmbed{m.discordEmbed()}})
+	payload := map[string]any{"embeds": []discordEmbed{m.discordEmbed()}}
+	if content, allowed := discordMentionContent(e.Mentions); allowed != nil {
+		payload["content"] = content
+		payload["allowed_mentions"] = allowed
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("encoding the Discord payload failed: %w", err)
 	}

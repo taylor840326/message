@@ -62,6 +62,7 @@ message/
 │   ├── discord.go               # Discord embed channel webhook + multipart file upload
 │   ├── file.go                 # File, Endpoint.SendFile/SupportsFile/FileSupportError
 │   ├── file_test.go            # file upload protocol/validation tests
+│   ├── mentions_test.go        # @-mention parsing/validation/payload tests
 │   └── notify_test.go           # httptest protocol tests for all five channels
 ├── go.mod                       # module github.com/taylor840326/message, go 1.22, zero dependencies
 ├── docs/                        # English documentation (this document set)
@@ -97,8 +98,9 @@ type Kind string                    // "wecom" | "feishu" | "dingtalk" | "slack"
 const (KindWeCom, KindFeishu, KindDingTalk, KindSlack, KindDiscord)
 
 type Endpoint struct {              // one configured robot
-	Kind Kind
-	Key  string                     // robot key/token, or a full webhook URL
+	Kind     Kind
+	Key      string   // robot key/token, or a full webhook URL
+	Mentions []string // optional reminder targets from `<channel>@a+b:` prefixes
 }
 
 type File struct {                  // one local file to upload
@@ -125,6 +127,7 @@ type Message struct {               // complete result of one command execution
 
 - Boundary between `Result` and `notify.Message`: `Result` is the "execution fact", `Message` is the "rendering input"; `Report(res, note)` performs one explicit conversion so the two packages never import each other.
 - `Endpoint.Key` holds a bare key/token, a `token:secret` pair (DingTalk), or a full webhook URL, normalized by `webhookURL()`; DingTalk signing is applied in its own sender, and Slack/Discord require a full URL at parse time.
+- `Endpoint.Mentions` holds normalized reminder targets parsed from `<channel>@<target>[+<target>]:<value>` (or the JSON key form). `ParseRobots` validates targets per channel via `normalizeMentionTarget`, rejects invalid values, and merges/de-duplicates mentions for duplicate channel+key fragments.
 - `Message` is an immutable DTO: `Send` only reads it, and every rendering method (Text/Markdown/CardBody plus SlackMarkdown/discordEmbed) derives from the same `fields()`, guaranteeing that all channels and dry-run see the same facts.
 - `File` is the file-upload counterpart: `Path` is required, `Name` defaults to `filepath.Base(Path)`, and `Size` is filled from `os.Stat` while validating that the path is a regular file. `SupportsFile()` is true only for WeCom and Discord; `FileSupportError()` returns the explicit reason for every other channel, and `SendFile` refuses unsupported endpoints without making a request.
 
@@ -248,6 +251,7 @@ Language policy (English-first): code comments and all user-visible strings—th
 | GitHub Actions credentials | workflows are abused to rewrite a release | `ci.yml` is read-only; `release.yml` grants only `contents: write` and is triggered only by tags |
 | Supply chain | dependency poisoning | zero third-party dependencies at runtime; CI uses only official actions (`actions/*`) and `softprops/action-gh-release` |
 | Sending to the wrong robot | a bare token is mistaken for another channel | the parser rejects tokens without a channel prefix (design D9) |
+| Wrong @-mention target | a username is pasted where an ID/mobile is required, or a malformed target silently pings nobody | targets are validated per channel at parse time (Slack/Discord ID forms, empty/whitespace rejection); invalid `MESSAGE_ROBOT` is reported and pushing is skipped |
 | Job records and daemon logs | command lines, output, and notification content on disk | state directory `0700`, files `0600`; the token exists only in `MESSAGE_ROBOT` and is never written to job records or logs (the dry-run rendering itself contains no token) |
 | File upload content | accidentally leaking file contents or webhook URLs into logs/output | `-dry-run` prints only the file name and size, never the content; upload error/skip lines use `Endpoint.Redacted()`; files are read only from the explicit `-file` path |
 
@@ -293,6 +297,8 @@ Adding a message field: add the field to `Message` → insert it at the right po
 Adding a CLI option: `fs.Bool/Duration` in `message.Main` (`cmd/message` only wires things up and holds no flags), and keep the behavior "stop at the first non-option argument" (design D11).
 
 Adding a job field: add it to `Job` in `jobs.go` and (if `-status` should show it) update the formatting in `message.go`; keep the fixed header of `-ps`. Platform-specific process/daemon primitives live in build-tagged `proc_<os>.go` / `daemon_<os>.go`; a new platform must implement `ProcessAlive` and `daemonSysProcAttr`.
+
+Adding @-mention support for a new channel: extend `normalizeMentionTarget` in `notify.go` for its accepted targets, render mentions in its `send<X>` payload (Feishu/DingTalk prepend/inline; Slack/Discord add content + allowed_mentions as appropriate), and add mention cases to `notify/mentions_test.go`.
 
 The same English-first policy applies here: new code comments and user-visible strings are English, and the English `docs/*.md` page is updated before the `docs/zh-CN/` mirror.
 
@@ -401,3 +407,13 @@ The same English-first policy applies here: new code comments and user-visible s
 | Version injection | `./message-v0.5.0-darwin-arm64 -version` | `message v0.5.0` |
 | File dry-run | `MESSAGE_ROBOT='wecom:demo,feishu:tok,dingtalk:tok:sec,slack:https://hooks.slack.com/services/T/B/S,discord:https://discord.com/api/webhooks/1/T' ./message-v0.5.0-darwin-arm64 -dry-run -file report.txt` | WeCom/Discord show `File: report.txt` + `Size: 6 bytes`; others show `(unsupported)` with reason; exit `0`; no secret printed |
 | Unsupported-only | `MESSAGE_ROBOT='feishu:tok' ./message-v0.5.0-darwin-arm64 -dry-run -file report.txt` | skipped with reason, exit `1` |
+
+### 9.11 @-mention reminders through `MESSAGE_ROBOT` (local verification, not released yet)
+
+| Check | Command / run | Result |
+| --- | --- | --- |
+| Format / vet / unit tests / race | `go test ./... && go vet ./... && go test -race ./... && gofmt -l .` | all 3 packages pass (including `notify/mentions_test.go` parsing/validation/payload tests and dry-run mention rendering) |
+| Cross-compile | `GOOS=linux go build ./...` / `GOOS=windows go build ./...` | pass |
+| Mention dry-run | `MESSAGE_ROBOT='wecom@alice+13800138000:key,feishu@ou_xxx:tok,dingtalk@13800138000+u2:dt:sec,slack@U012AB3CD:https://hooks.slack.com/services/T/B/S,discord@123456789012345678:https://discord.com/api/webhooks/1/T' message -dry-run -- sh -c 'echo hi; exit 0'` | each channel prints `mentions: ...`; WeCom shows the extra `mention reminder` preview; no secret printed |
+| Invalid targets | `wecom@:abc`, `feishu@bad!id:tok`, `slack@alice:<url>`, `discord@notanid:<url>` | rejected with explicit errors at parse time (also covered by unit tests) |
+

@@ -22,6 +22,7 @@ $ MESSAGE_ROBOT=dingtalk:<token>:<secret>,slack:<webhook-url>,discord:<webhook-u
 - 本地任务登记表跟踪它启动的每个命令：`message -ps` 列出运行中/已结束任务，`message -status <id>` 查看详情
 - 后台模式：`message -d -- cmd` 脱离终端运行命令，输出写入每任务日志，通知效果与前台一致
 - 直接发送文件：`message -file <path>` 把本地文件上传到已配置的机器人（企业微信、Discord 直发；其余渠道跳过并打印明确错误）后退出
+- 在 `MESSAGE_ROBOT` 里用 `@target` 渠道前缀配置提醒人（不增加新参数）
 
 ## 文档
 
@@ -110,6 +111,25 @@ MESSAGE_ROBOT="https://discord.com/api/webhooks/<id>/<token>"
 ```
 
 渠道前缀支持 `wecom` / `wx` / `qywx` / `企业微信`、`feishu` / `lark` / `fs` / `飞书`、`dingtalk` / `ding` / `钉钉`、`slack`、`discord`。Slack 与 Discord 必须填完整 Webhook URL（`slack:<url>`、`discord:<url>`，或直接给 URL 自动识别）。钉钉支持 `<access-token>`、`<access-token>:<sign-secret>`、完整 Webhook URL、或 `<完整URL>|<sign-secret>`；带 signing secret 时自动附加 HMAC-SHA256 的 `timestamp` 与 `sign` 查询参数。不带前缀的裸 token 无法判断渠道，会直接报错。
+
+### @ 提醒人
+
+在渠道前缀上添加 `@<target>[+<target>]` 即可配置提醒列表，不需要新增命令行参数：
+
+```console
+$ MESSAGE_ROBOT='wecom@alice+13800138000:<key>,feishu@ou_xxx:<token>,dingtalk@13800138000:<token>:<secret>,slack@U012AB3CD:<webhook-url>,discord@123456789012345678:<webhook-url>' message -- ./deploy.sh
+$ MESSAGE_ROBOT='{"wecom@alice":"<key>"}' message -- make -j8
+```
+
+| 渠道 | 支持的目标 | 提醒如何发送 |
+| --- | --- | --- |
+| 企业微信 | 成员 userid、中国手机号、`all` | markdown 报告后另发一条短 `text` 消息，带 `mentioned_list` / `mentioned_mobile_list` |
+| 飞书 | `open_id` / `user_id`、`all` | 卡片正文前加 `<at id=...></at>`（文本回退用 `<at user_id="...">`） |
+| 钉钉 | 手机号、userId、`all` | `at.atMobiles` / `at.atUserIds` / `at.isAtAll`，并在 markdown 中追加 `@target` |
+| Slack | 用户 ID（如 `U012AB3CD`）、`here`、`channel`、`everyone`、`all` | 消息开头加 `<@U012AB3CD>` / `<!here>` / `<!channel>` |
+| Discord | 纯数字用户 ID、`&roleID`、`here`、`everyone`、`all` | `content` 中加 `<@ID>` / `<@&ID>` / `@here`，并带 `allowed_mentions` |
+
+提醒只随命令完成通知发送（前台与 `-d` 后台任务），`-file` 会忽略。非法目标（例如把 Slack 用户名当 ID）会在解析 `MESSAGE_ROBOT` 时报错；`-dry-run` 会打印每个渠道的提醒列表。
 
 ### 推送效果
 

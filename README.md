@@ -22,6 +22,7 @@ The command's output passes straight through to the terminal (stdout/stderr are 
 - Tracks every command it starts in a local job registry: `message -ps` lists running/finished jobs, `message -status <id>` shows details
 - Background mode: `message -d -- cmd` detaches the command, writes its output to a per-job log, and still sends the same notification
 - Send a file directly: `message -file <path>` uploads a local file to every configured robot (WeCom and Discord natively; other channels are skipped with an explicit error) and exits
+- @-mention reminders configured entirely in `MESSAGE_ROBOT` via a `@target` channel prefix (no new flag)
 
 ## Documentation
 
@@ -108,6 +109,25 @@ MESSAGE_ROBOT="https://discord.com/api/webhooks/<id>/<token>"
 ```
 
 Channel prefixes accept `wecom` / `wx` / `qywx` / `企业微信`, `feishu` / `lark` / `fs` / `飞书`, `dingtalk` / `ding` / `钉钉`, `slack`, `discord`. Slack and Discord require a full webhook URL (`slack:<url>`, `discord:<url>`, or the bare URL which is auto-detected). DingTalk accepts `<access-token>`, `<access-token>:<sign-secret>`, a full webhook URL, or `<full webhook URL>|<sign-secret>`; the optional signing secret enables the HMAC-SHA256 `timestamp`+`sign` query parameters. A bare token without a prefix is rejected on purpose: guessing the vendor could deliver to the wrong robot.
+
+### @-mention reminders
+
+Add a reminder list to a channel prefix with `@<target>[+<target>]`; no new CLI parameter is needed:
+
+```console
+$ MESSAGE_ROBOT='wecom@alice+13800138000:<key>,feishu@ou_xxx:<token>,dingtalk@13800138000:<token>:<secret>,slack@U012AB3CD:<webhook-url>,discord@123456789012345678:<webhook-url>' message -- ./deploy.sh
+$ MESSAGE_ROBOT='{"wecom@alice":"<key>"}' message -- make -j8
+```
+
+| Channel | Accepted targets | Where the mention goes |
+| --- | --- | --- |
+| WeCom | member userid, Chinese mobile number, `all` | after the markdown report, one extra short `text` message with `mentioned_list` / `mentioned_mobile_list` |
+| Feishu | `open_id` / `user_id`, `all` | `<at id=...></at>` at the start of the card body (and `<at user_id="...">` in the text fallback) |
+| DingTalk | mobile number, userId, `all` | `at.atMobiles` / `at.atUserIds` / `at.isAtAll` plus `@target` tokens in the markdown |
+| Slack | user ID such as `U012AB3CD`, `here`, `channel`, `everyone`, `all` | `<@U012AB3CD>` / `<!here>` / `<!channel>` at the start of the message |
+| Discord | numeric user ID, `&roleID`, `here`, `everyone`, `all` | `content` with `<@ID>` / `<@&ID>` / `@here` plus `allowed_mentions` |
+
+Mentions are attached to command-completion notifications (foreground and `-d`) only; `-file` ignores them. Invalid targets (for example a Slack username instead of a user ID) are rejected when `MESSAGE_ROBOT` is parsed, and `-dry-run` prints the mention list for each channel.
 
 ### Rendered notification
 

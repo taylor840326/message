@@ -367,3 +367,26 @@ message/
 - **独立的 `SendFile` 链路** 而不是复用 `Send(ctx, Message)`：消息推送与文件上传协议不同（multipart vs JSON），退出语义也不同（文件模式没有被包装命令）。共享 `Endpoint`、`File` 与并发 `SendFiles` 模式让两条链路都保持简单。
 - **企业微信上传前大小检查**：避免发送必然被接口拒绝的上传，并给出明确的 `20 MiB` 错误；Discord 依赖服务端响应并输出其 JSON 错误。
 - **不处理目录/压缩包**：用户传入具体文件；打包由调用方负责。
+
+## 14. @ 提醒人（R16）
+
+### 14.1 语法与解析
+
+- 每个渠道前缀都可以在 `:` 或 `=` 分隔符前携带提醒列表：`<channel>@<target>[+<target>]`，例如 `wecom@alice+13800138000:<key>`、`feishu@ou_xxx:<token>`、`dingtalk@13800138000:<token>:<secret>`、`slack@U012AB3CD:<url>`、`discord@123456789012345678:<url>`，JSON 也支持 `{"wecom@alice":"<key>"}`。`Endpoint.Mentions []string` 保存归一化后的目标。
+- 解析时按第一个 `@` 拆前缀、按 `+` 拆目标；同一端点内去重；同一渠道+同一 key 的多个片段合并并去重提醒列表。
+- 目标校验：企业微信/钉钉接受 `all` 或不含空白/控制字符的非空 token（企业微信 11 位中国手机号走 `mentioned_mobile_list`）；飞书接受 `all` 或 `[A-Za-z0-9_-]+`（open_id/user_id）；Slack 接受 `all`/`here`/`channel`/`everyone` 或匹配 `^[A-Z][A-Z0-9]*$` 的用户 ID；Discord 接受 `all`/`here`/`everyone`、纯数字用户 ID 或 `&` 后跟纯数字角色 ID。非法目标会让整个 `MESSAGE_ROBOT` 解析失败。
+- `all` 统一归一为 `all`，各渠道发送器映射为各自的全员提醒形式。
+
+### 14.2 各渠道渲染
+
+| 渠道 | payload 变化 |
+| --- | --- |
+| 企业微信 | 先发 markdown 报告；配置提醒时再发一条 `msgtype=text` 消息：`content` 为 `Reminder: <title>`，`mentioned_list` 放 userid/`@all`，`mentioned_mobile_list` 放中国手机号。 |
+| 飞书 | 卡片 `lark_md` 正文前加 `<at id=target></at>`（`all` → `<at id=all></at>`）；文本回退前加 `<at user_id="target">name</at>`（`all` 显示 `All`）。 |
+| 钉钉 | markdown `text` 末尾追加 `\n\n@target @all`，顶层 `at` 对象携带 `atMobiles`、`atUserIds`、`isAtAll`。 |
+| Slack | 消息文本前加 mention token（`all`/`channel` → `<!channel>`，`here`/`everyone` → `<!here>`/`<!everyone>`，用户 ID → `<@ID>`），并用 `limit(..., 3900)` 截断。 |
+| Discord | 顶层 `content` 放 `<@ID>`、`<@&role>`、`@here` 或 `@everyone`；`allowed_mentions` 只解析配置的用户/角色/`everyone`；embeds 不变。 |
+
+- 提醒仅用于命令完成通知，包括 `-d` 后台任务；`-file` 忽略提醒。
+- `-dry-run` 逐端点打印 `mentions: a, b`，企业微信额外预览提醒文本；不发网络请求、不打印 secret。
+- 取舍：复用前缀保持配置方式与零依赖；企业微信 markdown 没有 mention 字段因此需要第二条消息（若 markdown 成功但提醒文本失败，该渠道按失败上报）；Discord 必须用 `content` 因为 embed 内 mention 不会通知；Slack/Discord 的严格校验用于提前发现「把用户名当 ID」之类的配置错误。

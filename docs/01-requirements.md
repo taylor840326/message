@@ -79,6 +79,17 @@ Constraints:
 - **Reuse `MESSAGE_ROBOT`**: no new robot/credential configuration or target filter; unsupported channels are skipped with an explicit error;
 - **File limits**: WeCom files up to 20 MiB; Discord follows the webhook upload limit; no directory, archive or multi-file upload in this round.
 
+### 2.5 Additional requirements: @-mention reminders through `MESSAGE_ROBOT` (this round)
+
+| # | Additional requirement | Interpretation | Acceptance point |
+| --- | --- | --- | --- |
+| R16 | Add @-mention reminders without adding a new CLI parameter, configured in `MESSAGE_ROBOT` | Every channel prefix accepts `<channel>@<target>[+<target>]` (also as a JSON key); targets: WeCom userid, Chinese mobile number or `all`; Feishu `open_id`/`user_id` or `all`; DingTalk mobile number, userId or `all`; Slack user ID or `here`/`channel`/`everyone`/`all`; Discord numeric user ID, `&roleID` or `here`/`everyone`/`all`. Reminders are sent only with command-completion notifications (foreground and `-d`), not with `-file`. Per-channel delivery: WeCom sends the markdown report and then one extra short `text` message carrying `mentioned_list` / `mentioned_mobile_list`; Feishu prepends `<at>` tags to the card body and text fallback; DingTalk sets the `at` object and `@target` tokens; Slack prepends `<@ID>` / `<!here>` / `<!channel>`; Discord adds top-level `content` plus `allowed_mentions` | `MESSAGE_ROBOT='wecom@alice+13800138000:<key>'` parses and `-dry-run` prints the mention list; malformed targets (empty list, whitespace, invalid Slack/Discord IDs) are rejected at parse time; all five channels' payloads are covered by httptest unit tests |
+
+Constraints:
+
+- **Reuse `MESSAGE_ROBOT`**: no new CLI parameter or credential variable; the extended prefix is still outbound-only;
+- **Zero third-party dependencies**: standard library only (no mention library).
+
 ## 3. Implicit requirements (not written by the user, but a wrapper must have them)
 
 These are the behavioural contracts of `time`-style tools; skipping them means breaking the user's script:
@@ -124,3 +135,6 @@ Every item below can be re-checked in the corresponding place in this repository
 - [x] An external module imports this repository via `replace` and can compile and call `Execute` / `Report` / `SendAll` / `notify.ParseRobots`
 - [ ] `message -file <path>` uploads to WeCom and Discord, skips Feishu/DingTalk/Slack with an explicit error, and returns `0`/`1` per the R15 exit rules
 - [ ] `-file -dry-run` prints the file name/size for supporting channels and the unsupported reason for others, without network requests or secrets
+- [ ] `MESSAGE_ROBOT='wecom@alice+13800138000:<key>'` and equivalent prefixes for Feishu/DingTalk/Slack/Discord parse into mention targets, and `-dry-run` lists them
+- [ ] Malformed mention targets are rejected when `MESSAGE_ROBOT` is parsed
+- [ ] Each channel's mention payload (WeCom extra text, Feishu `<at>`, DingTalk `at`, Slack mention tokens, Discord `content` + `allowed_mentions`) is covered by unit tests

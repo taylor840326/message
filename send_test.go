@@ -124,6 +124,27 @@ func TestPrintDryRunCoversNewChannels(t *testing.T) {
 	}
 }
 
+func TestPrintDryRunShowsMentions(t *testing.T) {
+	endpoints := []notify.Endpoint{
+		{Kind: notify.KindWeCom, Key: "demo", Mentions: []string{"alice", "13800138000"}},
+		{Kind: notify.KindSlack, Key: "https://hooks.slack.com/services/T/B/S", Mentions: []string{"U012AB3CD", "here"}},
+	}
+	var out bytes.Buffer
+	PrintDryRun(&out, endpoints, Report(sampleResult(), "nightly build"))
+
+	got := out.String()
+	for _, want := range []string{
+		"mentions: alice, 13800138000",
+		"----- WeCom mention reminder -----",
+		"Reminder: ✅ Command completed",
+		"mentions: U012AB3CD, here",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("dry-run output is missing %q:\n%s", want, got)
+		}
+	}
+}
+
 func TestSendFilesIndexAligned(t *testing.T) {
 	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
