@@ -62,8 +62,11 @@ func PrintDryRun(w io.Writer, endpoints []notify.Endpoint, msg notify.Message) {
 			fmt.Fprintln(w)
 		}
 		fmt.Fprintf(w, "===== %s plain text =====\n%s\n", ep.Name(), msg.Text())
-		if ep.Kind == notify.KindWeCom || ep.Kind == notify.KindFeishu {
+		switch ep.Kind {
+		case notify.KindWeCom, notify.KindFeishu, notify.KindDingTalk:
 			fmt.Fprintf(w, "\n----- %s markdown -----\n%s\n", ep.Name(), msg.Markdown())
+		case notify.KindSlack:
+			fmt.Fprintf(w, "\n----- %s markdown -----\n%s\n", ep.Name(), msg.SlackMarkdown())
 		}
 	}
 }

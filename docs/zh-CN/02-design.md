@@ -117,6 +117,8 @@ type Message struct {
 | `Text()` | `-dry-run` 输出、飞书文本回退 | 纯文本，首行标题，之后 `标签：值` |
 | `Markdown()` | 企业微信群机器人（`msgtype=markdown`） | 首行加粗标题；字段用 `> ` 引用块；命令值用反引号包住 |
 | `CardBody()` | 飞书交互式卡片 `div.lark_md` | 标签加粗；不用反引号（lark_md 行内代码语法不同） |
+| `SlackMarkdown()` | Slack Incoming Webhook | Slack mrkdwn：标题 `*...*` 加粗、`*标签*: 值`、命令用反引号包住，上限 3900 rune |
+| `discordEmbed()` | Discord 频道 Webhook | 彩色 embed（绿/橙/红状态色），每个消息字段对应一个 embed field，值按 Discord 限制截断 |
 
 标题（`Title()`）三态：
 
@@ -133,20 +135,29 @@ type Message struct {
 ```
 wecom:<key>                         单渠道
 wecom:<key>,feishu:<token>          逗号/分号/空白/换行分隔，可混用
+dingtalk:<token>[:<secret>]         钉钉 access token，可选加签 secret
+slack:<完整 webhook URL>            Slack Incoming Webhook（必须是完整 URL）
+discord:<完整 webhook URL>          Discord 频道 Webhook（必须是完整 URL）
+dingtalk:<完整 webhook URL>|<secret>  钉钉完整 URL + 加签 secret
 wecom=<key>;feishu=<token>          等号形式
 {"wecom":"<key>","feishu":"<token>"} JSON 形式（键按字典序解析，结果确定）
 https://qyapi.weixin.qq.com/...?key=xxx    完整 URL（按 host 判渠道）
 https://open.feishu.cn/.../hook/xxx        完整 URL
+https://oapi.dingtalk.com/robot/send?access_token=xxx  完整 URL
+https://hooks.slack.com/services/...       完整 URL
+https://discord.com/api/webhooks/...       完整 URL
 ```
 
 规则：
 
 1. 空值 → 返回空列表（调用方静默跳过推送）；
-2. 渠道别名：`wecom|wx|wxwork|qywx|weixin|work|workwechat|企业微信`、`feishu|lark|fs|飞书`；
+2. 渠道别名：`wecom|wx|wxwork|qywx|weixin|work|workwechat|企业微信`、`feishu|lark|fs|飞书`、`dingtalk|ding|钉钉`、`slack`、`discord`；
 3. 裸 token（无分隔符/无 `://`）→ 报错，**不猜渠道**；
 4. 空 key → 报错；
 5. 同一渠道 + 同一 key（忽略大小写）→ 去重，避免重复发两条；
-6. URL 形式按 host 判定：含 `weixin.qq.com`/`qyapi.weixin` → 企业微信；含 `feishu`/`larksuite` → 飞书。
+6. URL 形式按 host 判定：含 `weixin.qq.com`/`qyapi.weixin` → 企业微信；含 `feishu`/`larksuite` → 飞书；含 `dingtalk.com` → 钉钉；后缀 `slack.com` → Slack；`discord.com` / `discordapp.com` → Discord；
+7. Slack/Discord 的 key 必须是完整 `http://`/`https://` URL，`slack:abc` 这类非 URL 前缀值会报错；
+8. 钉钉 key 形态：`token`、`token:secret`、完整 webhook URL、`完整URL|secret`；带 secret 时在查询参数附加 `timestamp`（Unix 毫秒）与 `sign = base64(HMAC-SHA256(secret, timestamp + "\n" + secret))`。
 
 ## 7. 推送
 
@@ -162,6 +173,9 @@ for i, ep := range endpoints:
 
 - 企业微信：HTTP 状态 200 且 `errcode == 0` 才算成功，否则把 `errcode/errmsg` 带出来；
 - 飞书：`code == 0 && StatusCode == 0` 才算成功；卡片失败会自动再发一次 `msg_type=text`，两次都失败才报错（错误信息同时带卡片与文本的失败原因）；
+- 钉钉：发送 `msgtype=markdown`（title 上限 64 rune）；HTTP 200 且 `errcode == 0` 才算成功，否则输出 `errcode/errmsg`；配置带 secret 时自动附加签名参数；
+- Slack：向 Incoming Webhook POST `{"text": SlackMarkdown()}`；只有 HTTP 200 且响应体为 `ok` 才算成功；
+- Discord：向频道 Webhook POST `{"embeds":[discordEmbed()]}`；2xx（通常 204）即成功，否则输出 JSON `code/message`；
 - HTTP 客户端 20s 兜底，响应体最多读 1 MiB；
 - 所有报错路径都经过 `redactURL`：`?key=****`、`/hook/****`；`*url.Error` 被 `unwrapURLError` 剥掉外层（外层字符串含完整 URL）。
 
@@ -200,7 +214,7 @@ for i, ep := range endpoints:
 
 ## 10. 测试策略
 
-- `notify`：`httptest` 起假 webhook，断言请求体（`msgtype`、markdown content、卡片 header）、错误码分支、飞书卡片→文本回退（断言两次请求）、`Redacted` 不泄漏；
+- `notify`：`httptest` 起假 webhook，断言请求体（`msgtype`、markdown content、卡片 header）、错误码分支、飞书卡片→文本回退（断言两次请求）、钉钉加签/时间戳/errcode、Slack `ok` 校验、Discord embed/2xx/错误 JSON、五渠道前缀解析、`Redacted` 不泄露；
 - 根包 `message`：`ExecuteWith` 的退出码/启动失败/空 argv、`Report` 的字段映射、`SendAll` 的下标对齐、`PrintDryRun` 的双渠道渲染、`JoinCommand/ShellQuote` 的引号用例（空格、空串、单引号、shell 元字符）；
 - `cmd/message`：只测 CLI 接线——`-version`、`-h`、无命令、未知选项、`--` 之后的参数归子命令、退出码透传、`-dry-run` 输出双渠道渲染（用缓冲替代真实 stdio，不碰网络）；
 - CI 跑 `gofmt -l` + `go vet` + `go test -race`；
@@ -231,9 +245,12 @@ message/
 ├── daemon_windows.go      # detached 进程组 / 隐藏窗口属性
 ├── jobs_test.go           # 任务登记表单测
 ├── notify/                # 公开通知包：模型/渲染/解析/协议（原 internal/notify）
-│   ├── notify.go
+│   ├── notify.go           # 模型、ParseRobots、HTTP 传输、脱敏
 │   ├── wecom.go
 │   ├── feishu.go
+│   ├── dingtalk.go         # 钉钉 markdown + 可选 HMAC-SHA256 加签
+│   ├── slack.go            # Slack mrkdwn Incoming Webhook
+│   ├── discord.go          # Discord embed 频道 Webhook
 │   └── notify_test.go
 ├── go.mod                 # module github.com/taylor840326/message
 ├── docs/
@@ -270,7 +287,7 @@ message/
 ### 11.4 语言策略
 
 - **代码与运行时文案英文**：注释、日志、debug 输出、所有用户可见字符串（字段标签 `Command` / `Started` / `Finished` / `Duration` / `Exit code` / `Host` / `Note`，三种标题 `✅ Command completed`、`⚠️ Command interrupted (signal: killed)`、`❌ Command failed (exit code 7)`，usage 与错误信息）全部英文，`-dry-run` 输出同样如此。
-- **`notify` 只把中文别名当输入**：`ParseRobots` 仍识别 `MESSAGE_ROBOT` 里的 `企业微信` / `飞书`，因为既有凭证和 CI 变量可能已在用；它们是解析输入，从不作为输出。
+- **`notify` 只把中文别名当输入**：`ParseRobots` 仍识别 `MESSAGE_ROBOT` 里的 `企业微信` / `飞书` / `钉钉`，因为既有凭证和 CI 变量可能已在用；它们是解析输入，从不作为输出。
 - **文档英文为主、中文镜像**：`docs/` 为英文主版本，`docs/zh-CN/` 逐文件镜像，每页顶部有 `English | 简体中文` 语言行。
 - **README 英文 + 语言选择**：`README.md` 为英文并链接简体中文 `README.zh-CN.md`。
 - **提交信息英文**：git 提交信息同样用英文，与代码语言一致。

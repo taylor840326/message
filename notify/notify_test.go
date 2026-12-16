@@ -2,6 +2,9 @@ package notify
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -261,5 +264,231 @@ func TestRedactedHidesSecrets(t *testing.T) {
 		if strings.Contains(ep.Redacted(), "SECRET") {
 			t.Fatalf("redacted form leaked the secret: %s", ep.Redacted())
 		}
+	}
+}
+
+func TestParseRobotsNewChannels(t *testing.T) {
+	t.Run("channel prefixes", func(t *testing.T) {
+		eps, err := ParseRobots("dingtalk:tok:signsecret,slack:https://hooks.slack.com/services/T/B/SECRET,discord:https://discord.com/api/webhooks/1/TOKEN")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(eps) != 3 {
+			t.Fatalf("expected 3 endpoints, got %d: %+v", len(eps), eps)
+		}
+		if eps[0].Kind != KindDingTalk || eps[0].Key != "tok:signsecret" {
+			t.Fatalf("unexpected DingTalk endpoint: %+v", eps[0])
+		}
+		if eps[1].Kind != KindSlack || !strings.HasPrefix(eps[1].Key, "https://hooks.slack.com/") {
+			t.Fatalf("unexpected Slack endpoint: %+v", eps[1])
+		}
+		if eps[2].Kind != KindDiscord || !strings.HasPrefix(eps[2].Key, "https://discord.com/") {
+			t.Fatalf("unexpected Discord endpoint: %+v", eps[2])
+		}
+	})
+
+	t.Run("full urls are auto-detected", func(t *testing.T) {
+		raw := strings.Join([]string{
+			"https://oapi.dingtalk.com/robot/send?access_token=dt",
+			"https://hooks.slack.com/services/T/B/sl",
+			"https://discord.com/api/webhooks/1/dc",
+		}, ",")
+		eps, err := ParseRobots(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertEndpoints(t, eps, map[Kind]string{
+			KindDingTalk: "https://oapi.dingtalk.com/robot/send?access_token=dt",
+			KindSlack:    "https://hooks.slack.com/services/T/B/sl",
+			KindDiscord:  "https://discord.com/api/webhooks/1/dc",
+		})
+	})
+
+	t.Run("aliases", func(t *testing.T) {
+		eps, err := ParseRobots("钉钉:tok,slack:https://hooks.slack.com/services/T/B/x,discord:https://discordapp.com/api/webhooks/1/x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(eps) != 3 || eps[0].Kind != KindDingTalk || eps[0].Key != "tok" {
+			t.Fatalf("unexpected endpoints: %+v", eps)
+		}
+	})
+
+	t.Run("slack and discord require a full URL", func(t *testing.T) {
+		for _, raw := range []string{"slack:abc", "discord:abc"} {
+			if _, err := ParseRobots(raw); err == nil {
+				t.Fatalf("expected an error for %q", raw)
+			}
+		}
+	})
+}
+
+func TestRedactedHidesNewChannelSecrets(t *testing.T) {
+	eps, err := ParseRobots("dingtalk:SECRET-TOKEN:SECRET-SIGN,slack:https://hooks.slack.com/services/T1/B2/SECRET-SLACK,discord:https://discord.com/api/webhooks/123/SECRET-DISCORD,https://oapi.dingtalk.com/robot/send?access_token=SECRET-DT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ep := range eps {
+		red := ep.Redacted()
+		if strings.Contains(red, "SECRET") {
+			t.Fatalf("redacted form leaked the secret: %s", red)
+		}
+	}
+}
+
+func TestSendDingTalk(t *testing.T) {
+	var body []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query().Get("access_token"); got != "tok" {
+			t.Errorf("access_token = %q, want tok", got)
+		}
+		body, _ = io.ReadAll(r.Body)
+		_, _ = io.WriteString(w, `{"errcode":0,"errmsg":"ok"}`)
+	}))
+	defer srv.Close()
+
+	ep := Endpoint{Kind: KindDingTalk, Key: srv.URL + "?access_token=tok"}
+	if err := ep.Send(context.Background(), sampleMessage()); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+
+	var p struct {
+		MsgType  string `json:"msgtype"`
+		Markdown struct {
+			Title string `json:"title"`
+			Text  string `json:"text"`
+		} `json:"markdown"`
+	}
+	if err := json.Unmarshal(body, &p); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if p.MsgType != "markdown" || !strings.Contains(p.Markdown.Title, "Command completed") {
+		t.Fatalf("unexpected payload: %s", body)
+	}
+	if !strings.Contains(p.Markdown.Text, "make -j8") || !strings.Contains(p.Markdown.Text, "nightly build") {
+		t.Fatalf("unexpected content:\n%s", p.Markdown.Text)
+	}
+}
+
+func TestSendDingTalkSigned(t *testing.T) {
+	secret := "SECdemo"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ts := r.URL.Query().Get("timestamp")
+		sign := r.URL.Query().Get("sign")
+		if ts == "" || sign == "" {
+			t.Errorf("missing timestamp/sign query: %s", r.URL.RawQuery)
+		}
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write([]byte(ts + "\n" + secret))
+		want := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		if sign != want {
+			t.Errorf("sign = %q, want %q", sign, want)
+		}
+		_, _ = io.WriteString(w, `{"errcode":0,"errmsg":"ok"}`)
+	}))
+	defer srv.Close()
+
+	ep := Endpoint{Kind: KindDingTalk, Key: srv.URL + "|" + secret}
+	if err := ep.Send(context.Background(), sampleMessage()); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+}
+
+func TestSendDingTalkError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"errcode":310000,"errmsg":"sign not match"}`)
+	}))
+	defer srv.Close()
+
+	ep := Endpoint{Kind: KindDingTalk, Key: srv.URL}
+	err := ep.Send(context.Background(), sampleMessage())
+	if err == nil || !strings.Contains(err.Error(), "310000") {
+		t.Fatalf("expected an errcode=310000 error, got %v", err)
+	}
+}
+
+func TestSendSlack(t *testing.T) {
+	var body []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ = io.ReadAll(r.Body)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+
+	ep := Endpoint{Kind: KindSlack, Key: srv.URL}
+	if err := ep.Send(context.Background(), sampleMessage()); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	var p struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(body, &p); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if !strings.Contains(p.Text, "✅ Command completed") || !strings.Contains(p.Text, "`make -j8`") {
+		t.Fatalf("unexpected Slack text:\n%s", p.Text)
+	}
+}
+
+func TestSendSlackError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "invalid_payload", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	ep := Endpoint{Kind: KindSlack, Key: srv.URL}
+	err := ep.Send(context.Background(), sampleMessage())
+	if err == nil || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("expected http=400 error, got %v", err)
+	}
+}
+
+func TestSendDiscord(t *testing.T) {
+	var body []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	ep := Endpoint{Kind: KindDiscord, Key: srv.URL}
+	if err := ep.Send(context.Background(), sampleMessage()); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	var p struct {
+		Embeds []struct {
+			Title  string `json:"title"`
+			Color  int    `json:"color"`
+			Fields []struct {
+				Name  string `json:"name"`
+				Value string `json:"value"`
+			} `json:"fields"`
+		} `json:"embeds"`
+	}
+	if err := json.Unmarshal(body, &p); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	if len(p.Embeds) != 1 || !strings.Contains(p.Embeds[0].Title, "Command completed") {
+		t.Fatalf("unexpected embeds: %s", body)
+	}
+	if p.Embeds[0].Color != 0x2ECC71 {
+		t.Fatalf("color = %#x, want green", p.Embeds[0].Color)
+	}
+	if len(p.Embeds[0].Fields) == 0 || !strings.Contains(p.Embeds[0].Fields[0].Value, "make -j8") {
+		t.Fatalf("unexpected fields: %+v", p.Embeds[0].Fields)
+	}
+}
+
+func TestSendDiscordError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"code":50035,"message":"Invalid Form Body"}`)
+	}))
+	defer srv.Close()
+
+	ep := Endpoint{Kind: KindDiscord, Key: srv.URL}
+	err := ep.Send(context.Background(), sampleMessage())
+	if err == nil || !strings.Contains(err.Error(), "50035") {
+		t.Fatalf("expected a code=50035 error, got %v", err)
 	}
 }

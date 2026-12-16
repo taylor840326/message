@@ -54,6 +54,18 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 - **任务跟踪范围（R12）**：只跟踪 `message` 自己启动的命令，这是任务登记表，不是通用进程扫描器；记录用子进程 PID 作 id，PID 复用最多影响存活判定，不会把无关进程显示成任务。
 - **后台模式是薄封装（R13）**：`-d` 只负责脱离进程（Unix 用 setsid，Windows 用 detached 进程组），不做调度、排队、重试、自动重启或日志轮转。任务记录与后台日志位于 `MESSAGE_STATE_DIR`（默认 `~/.message`），可手动清理。
 
+### 2.3 补充需求：钉钉、Slack 与 Discord 渠道
+
+| # | 补充需求 | 解读 | 验收点 |
+| --- | --- | --- | --- |
+| R14 | 纳入钉钉、Slack、Discord 通知渠道 | 五个渠道共用同一 `Message` 模型与并发推送；钉钉发 markdown 并支持可选 HMAC-SHA256 加签，Slack 发 mrkdwn 文本到 Incoming Webhook，Discord 发彩色 embed 到频道 Webhook | `MESSAGE_ROBOT=dingtalk:<token>:<secret>,slack:<url>,discord:<url>` 可并发发送；HTTP 状态与业务错误码会报错；token/secret 不泄露；`-dry-run` 渲染所有已配置渠道 |
+
+约束：
+
+- **纯出站通知**：不做双向 Bot、不接收回调消息、不接受交互命令；
+- **保持零第三方依赖**：仍只用标准库；
+- **统一 `MESSAGE_ROBOT` 前缀配置**：`dingtalk:` / `slack:` / `discord:` 与 `wecom:` / `feishu:` 使用相同的 `channel:value` 语法（Slack/Discord 的 value 必须是完整 Webhook URL；钉钉支持 token / token:secret / 完整 URL / URL|secret；裸 URL 按 host 自动识别）。
+
 ## 3. 隐含需求（用户没写，但一个「包装器」必须有）
 
 这些是 `time` 类工具的行为约定，不做就等于把用户的脚本弄坏：
@@ -75,7 +87,7 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 - **不做任务调度器**：不排队、不重试、不自动重启、不做依赖编排；`-d` 只启动一个后台任务并登记它；
 - **不做通用进程扫描 / 不做日志采集上传**：任务跟踪仅覆盖 `message` 启动的命令；后台输出只写入本地每任务日志文件（不上传），且不做日志轮转（飞书回退文本消息时仍不附带命令输出）；
 - **不做多级通知策略**（只在结束时发一条，不区分成功/失败发不同群）；
-- **不做飞书签名校验**（要求机器人关闭「签名校验」，见 README）；
+- **不做飞书签名校验**（要求机器人关闭「签名校验」，见 README）；钉钉加签已支持，但 Slack/Discord 的交互式 Bot、回调与入站消息不在范围内；
 - **不接管 shell 语义**：不解析管道、重定向、通配符——那是 shell 的事，`message` 只接收已经展开的 argv。
 
 ## 5. 验收标准
@@ -90,6 +102,8 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 - [x] 两个都配时并发发送，单渠道失败不影响另一渠道
 - [x] `MESSAGE_ROBOT=garbage` 时报错并跳过推送，命令仍正常执行、退出码不变
 - [x] `-dry-run` 打印两种渠道的最终渲染结果且不产生网络请求
+- [x] `MESSAGE_ROBOT` 前缀可解析钉钉、Slack、Discord；钉钉加签会附加 `timestamp` 与 HMAC-SHA256 `sign`；Slack/Discord 必须填完整 URL
+- [x] 单测覆盖钉钉/Slack/Discord 成功、协议错误、脱敏与 `-dry-run` 渲染
 - [x] 推 `v0.1.0` 后 Release 页面有 6 个平台产物与 `checksums.txt`，校验全部通过
 - [x] 从 Release 下载的 darwin-arm64 二进制 `--version` 输出 `message v0.1.0`
 - [x] 结构为 `cmd/message/main.go` + 根包 `message`，仓库内不存在 `internal/`

@@ -1,5 +1,5 @@
 // Package notify renders command-completion notifications and delivers them to
-// WeCom and Feishu group robots.
+// group-robot webhooks: WeCom, Feishu, DingTalk, Slack and Discord.
 package notify
 
 import (
@@ -24,6 +24,12 @@ const (
 	KindWeCom Kind = "wecom"
 	// KindFeishu is a Feishu group robot.
 	KindFeishu Kind = "feishu"
+	// KindDingTalk is a DingTalk group robot.
+	KindDingTalk Kind = "dingtalk"
+	// KindSlack is a Slack incoming webhook.
+	KindSlack Kind = "slack"
+	// KindDiscord is a Discord channel webhook.
+	KindDiscord Kind = "discord"
 )
 
 // Message describes one finished command run.
@@ -55,23 +61,7 @@ func (m Message) Title() string {
 
 // Name is a human readable channel name used in logs.
 func (e Endpoint) Name() string {
-	switch e.Kind {
-	case KindWeCom:
-		return "WeCom"
-	case KindFeishu:
-		return "Feishu"
-	}
-	return string(e.Kind)
-}
-
-func (e Endpoint) kindName() string {
-	switch e.Kind {
-	case KindWeCom:
-		return "WeCom"
-	case KindFeishu:
-		return "Feishu"
-	}
-	return string(e.Kind)
+	return kindName(e.Kind)
 }
 
 // Endpoint is one configured robot.
@@ -83,6 +73,12 @@ type Endpoint struct {
 
 // Redacted returns a log-safe representation; secrets never leak into output.
 func (e Endpoint) Redacted() string {
+	if e.Kind == KindDingTalk {
+		if target, _ := dingTalkTarget(e.Key); strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
+			return redactURL(target)
+		}
+		return e.Name() + ":****"
+	}
 	if strings.HasPrefix(e.Key, "http://") || strings.HasPrefix(e.Key, "https://") {
 		return redactURL(e.Key)
 	}
@@ -98,6 +94,11 @@ func (e Endpoint) webhookURL() string {
 		return "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + e.Key
 	case KindFeishu:
 		return "https://open.feishu.cn/open-apis/bot/v2/hook/" + e.Key
+	case KindDingTalk:
+		u, _ := dingTalkTarget(e.Key)
+		return u
+	case KindSlack, KindDiscord:
+		return e.Key
 	}
 	return ""
 }
@@ -109,6 +110,12 @@ func (e Endpoint) Send(ctx context.Context, m Message) error {
 		return e.sendWeCom(ctx, m)
 	case KindFeishu:
 		return e.sendFeishu(ctx, m)
+	case KindDingTalk:
+		return e.sendDingTalk(ctx, m)
+	case KindSlack:
+		return e.sendSlack(ctx, m)
+	case KindDiscord:
+		return e.sendDiscord(ctx, m)
 	}
 	return fmt.Errorf("unknown robot kind %q", e.Kind)
 }
@@ -207,7 +214,8 @@ func (m Message) Text() string {
 //
 // Accepted shapes:
 //
-//	wecom:<key>,feishu:<token>
+//	wecom:<key>,feishu:<token>,dingtalk:<token>[:<secret>]
+//	slack:<webhook-url>,discord:<webhook-url>
 //	wecom=<key>;feishu=<token>
 //	{"wecom":"<key>","feishu":"<token>"}
 //	https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>
@@ -225,6 +233,9 @@ func ParseRobots(raw string) ([]Endpoint, error) {
 		value = strings.TrimSpace(value)
 		if value == "" {
 			return fmt.Errorf("empty key/token for %s", kindName(kind))
+		}
+		if (kind == KindSlack || kind == KindDiscord) && !strings.HasPrefix(value, "http://") && !strings.HasPrefix(value, "https://") {
+			return fmt.Errorf("%s requires a full webhook URL", kindName(kind))
 		}
 		for _, e := range out {
 			if e.Kind == kind && strings.EqualFold(e.Key, value) {
@@ -248,7 +259,7 @@ func ParseRobots(raw string) ([]Endpoint, error) {
 		for _, k := range keys {
 			kind, ok := normalizeKind(k)
 			if !ok {
-				return nil, fmt.Errorf("unknown channel %q in MESSAGE_ROBOT (supported: wecom / feishu)", k)
+				return nil, fmt.Errorf("unknown channel %q in MESSAGE_ROBOT (supported: wecom / feishu / dingtalk / slack / discord)", k)
 			}
 			if err := add(kind, m[k]); err != nil {
 				return nil, err
@@ -262,6 +273,15 @@ func ParseRobots(raw string) ([]Endpoint, error) {
 		if part == "" {
 			continue
 		}
+		sep := strings.IndexFunc(part, func(r rune) bool { return r == ':' || r == '=' })
+		if sep > 0 {
+			if kind, ok := normalizeKind(part[:sep]); ok {
+				if err := add(kind, part[sep+1:]); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
 		if strings.Contains(part, "://") {
 			kind, ok := kindFromURL(part)
 			if !ok {
@@ -272,17 +292,10 @@ func ParseRobots(raw string) ([]Endpoint, error) {
 			}
 			continue
 		}
-		sep := strings.IndexFunc(part, func(r rune) bool { return r == ':' || r == '=' })
 		if sep <= 0 || sep == len(part)-1 {
-			return nil, fmt.Errorf("unrecognised config fragment %q; use wecom:<key> or feishu:<token>", part)
+			return nil, fmt.Errorf("unrecognised config fragment %q; use <channel>:<key> (wecom / feishu / dingtalk / slack / discord)", part)
 		}
-		kind, ok := normalizeKind(part[:sep])
-		if !ok {
-			return nil, fmt.Errorf("unknown channel %q in MESSAGE_ROBOT (supported: wecom / feishu)", part[:sep])
-		}
-		if err := add(kind, part[sep+1:]); err != nil {
-			return nil, err
-		}
+		return nil, fmt.Errorf("unknown channel %q in MESSAGE_ROBOT (supported: wecom / feishu / dingtalk / slack / discord)", part[:sep])
 	}
 	return out, nil
 }
@@ -302,6 +315,12 @@ func normalizeKind(s string) (Kind, bool) {
 		return KindWeCom, true
 	case "feishu", "lark", "飞书", "fs":
 		return KindFeishu, true
+	case "dingtalk", "ding", "钉钉":
+		return KindDingTalk, true
+	case "slack":
+		return KindSlack, true
+	case "discord":
+		return KindDiscord, true
 	}
 	return "", false
 }
@@ -312,6 +331,12 @@ func kindName(k Kind) string {
 		return "WeCom"
 	case KindFeishu:
 		return "Feishu"
+	case KindDingTalk:
+		return "DingTalk"
+	case KindSlack:
+		return "Slack"
+	case KindDiscord:
+		return "Discord"
 	}
 	return string(k)
 }
@@ -327,6 +352,12 @@ func kindFromURL(raw string) (Kind, bool) {
 		return KindWeCom, true
 	case strings.Contains(host, "feishu"), strings.Contains(host, "larksuite"):
 		return KindFeishu, true
+	case strings.Contains(host, "dingtalk.com"):
+		return KindDingTalk, true
+	case strings.HasSuffix(host, "slack.com"):
+		return KindSlack, true
+	case host == "discord.com", strings.HasSuffix(host, ".discord.com"), host == "discordapp.com", strings.HasSuffix(host, ".discordapp.com"):
+		return KindDiscord, true
 	}
 	return "", false
 }
@@ -338,12 +369,20 @@ func redactURL(raw string) string {
 		return "<invalid url>"
 	}
 	q := u.Query()
-	if q.Has("key") {
-		q.Set("key", "****")
-		u.RawQuery = q.Encode()
+	for _, name := range []string{"key", "access_token", "sign", "secret", "token"} {
+		if q.Has(name) {
+			q.Set(name, "****")
+		}
 	}
+	u.RawQuery = q.Encode()
 	if i := strings.Index(u.Path, "/hook/"); i >= 0 {
 		u.Path = u.Path[:i+len("/hook/")] + "****"
+	}
+	if i := strings.Index(u.Path, "/services/"); i >= 0 {
+		u.Path = u.Path[:i+len("/services/")] + "****"
+	}
+	if i := strings.Index(u.Path, "/webhooks/"); i >= 0 {
+		u.Path = u.Path[:i+len("/webhooks/")] + "****"
 	}
 	return u.String()
 }

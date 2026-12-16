@@ -94,3 +94,30 @@ func TestPrintDryRunCoversBothChannels(t *testing.T) {
 		}
 	}
 }
+
+func TestPrintDryRunCoversNewChannels(t *testing.T) {
+	endpoints := []notify.Endpoint{
+		{Kind: notify.KindDingTalk, Key: "tok:secret"},
+		{Kind: notify.KindSlack, Key: "https://hooks.slack.com/services/T/B/S"},
+		{Kind: notify.KindDiscord, Key: "https://discord.com/api/webhooks/1/T"},
+	}
+	var out bytes.Buffer
+	PrintDryRun(&out, endpoints, Report(sampleResult(), "nightly build"))
+
+	got := out.String()
+	for _, want := range []string{
+		"===== DingTalk plain text =====",
+		"----- DingTalk markdown -----",
+		"===== Slack plain text =====",
+		"----- Slack markdown -----",
+		"===== Discord plain text =====",
+		"Note: nightly build",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("dry-run output is missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "secret") {
+		t.Errorf("dry-run leaked a credential:\n%s", got)
+	}
+}

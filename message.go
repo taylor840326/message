@@ -1,5 +1,5 @@
-// Package message runs a command and reports its outcome to WeCom and/or
-// Feishu group robots once the command finishes.
+// Package message runs a command and reports its outcome to WeCom, Feishu,
+// DingTalk, Slack and/or Discord group robots once the command finishes.
 //
 // It is meant to be used exactly like time(1):
 //
@@ -40,7 +40,7 @@ import (
 // and local builds fall back to "dev".
 var Version = "dev"
 
-const usageText = `message - run a command and push the result to WeCom / Feishu when it finishes
+const usageText = `message - run a command and push the result to chat group robots when it finishes
 
 Usage:
   message [options] -- <command> [args...]
@@ -59,10 +59,12 @@ Options:
 
 Environment:
   MESSAGE_ROBOT   robot credentials (required); any of:
-                    wecom:<key>,feishu:<token>
+                    wecom:<key>,feishu:<token>,dingtalk:<token>[:<secret>]
+                    slack:<webhook-url>,discord:<webhook-url>
                     wecom=<key>;feishu=<token>
                     {"wecom":"<key>","feishu":"<token>"}
                     https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>
+                    dingtalk:<access-token>[:<sign-secret>]  (and full webhook URLs)
   MESSAGE_BODY    extra note; the line is left empty when unset
   MESSAGE_STATE_DIR
                   directory for job records and background logs

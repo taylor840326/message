@@ -117,6 +117,8 @@ type Message struct {
 | `Text()` | `-dry-run` output, Feishu text fallback | Plain text, the title on the first line, then `Label: value` |
 | `Markdown()` | WeCom group robot (`msgtype=markdown`) | Bold title on the first line; fields as `> ` quote blocks; the command value wrapped in backticks |
 | `CardBody()` | Feishu interactive card `div.lark_md` | Bold labels; no backticks (lark_md has a different inline-code syntax) |
+| `SlackMarkdown()` | Slack incoming webhook | Slack mrkdwn: bold title `*...*`, `*Label*: value`, command wrapped in backticks, capped at 3900 runes |
+| `discordEmbed()` | Discord channel webhook | Embed with title, coloured status bar (green/orange/red) and one field per message field; values capped to fit Discord limits |
 
 The title (`Title()`) has three states:
 
@@ -133,20 +135,29 @@ Command-line quote restoration: an argument containing only `[A-Za-z0-9_@%+=:,./
 ```
 wecom:<key>                         single channel
 wecom:<key>,feishu:<token>          comma/semicolon/whitespace/newline separated, may be mixed
+dingtalk:<token>[:<secret>]         DingTalk access token, optional signing secret
+slack:<full-webhook-url>            Slack incoming webhook (full URL required)
+discord:<full-webhook-url>          Discord channel webhook (full URL required)
+dingtalk:<full-webhook-url>|<secret>  DingTalk full URL with signing secret
 wecom=<key>;feishu=<token>          equals form
 {"wecom":"<key>","feishu":"<token>"} JSON form (keys parsed in lexicographic order, deterministic result)
 https://qyapi.weixin.qq.com/...?key=xxx    full URL (channel determined by host)
 https://open.feishu.cn/.../hook/xxx        full URL
+https://oapi.dingtalk.com/robot/send?access_token=xxx  full URL
+https://hooks.slack.com/services/...      full URL
+https://discord.com/api/webhooks/...      full URL
 ```
 
 Rules:
 
 1. Empty value → return an empty list (the caller silently skips pushing);
-2. Channel aliases: `wecom|wx|wxwork|qywx|weixin|work|workwechat|企业微信`, `feishu|lark|fs|飞书`;
+2. Channel aliases: `wecom|wx|wxwork|qywx|weixin|work|workwechat|企业微信`, `feishu|lark|fs|飞书`, `dingtalk|ding|钉钉`, `slack`, `discord`;
 3. Bare token (no separator / no `://`) → error, **never guess the channel**;
 4. Empty key → error;
 5. Same channel + same key (case-insensitive) → deduplicated, to avoid sending two duplicate messages;
-6. The URL form is decided by host: containing `weixin.qq.com`/`qyapi.weixin` → WeCom; containing `feishu`/`larksuite` → Feishu.
+6. The URL form is decided by host: containing `weixin.qq.com`/`qyapi.weixin` → WeCom; containing `feishu`/`larksuite` → Feishu; containing `dingtalk.com` → DingTalk; suffix `slack.com` → Slack; `discord.com` / `discordapp.com` → Discord;
+7. Slack/Discord keys must be full `http://`/`https://` URLs; a prefixed fragment such as `slack:abc` is rejected;
+8. DingTalk key forms: `token`, `token:secret`, full webhook URL, or `fullURL|secret`; with a secret the request appends `timestamp` (Unix milliseconds) and `sign = base64(HMAC-SHA256(secret, timestamp + "\n" + secret))`.
 
 ## 7. Pushing
 
@@ -162,6 +173,9 @@ print all errors after sorting them as strings
 
 - WeCom: only HTTP status 200 with `errcode == 0` counts as success, otherwise `errcode/errmsg` is surfaced;
 - Feishu: only `code == 0 && StatusCode == 0` counts as success; a card failure automatically sends one more `msg_type=text`, and only both failing is an error (the error message carries the failure reasons of both the card and the text);
+- DingTalk: posts `msgtype=markdown` (title capped at 64 runes); only HTTP 200 with `errcode == 0` counts as success, otherwise `errcode/errmsg` is surfaced; signing is applied when the key carries a secret;
+- Slack: posts `{"text": SlackMarkdown()}` to the Incoming Webhook URL; only HTTP 200 with body `ok` counts as success;
+- Discord: posts `{"embeds":[discordEmbed()]}` to the channel webhook; any 2xx (usually 204) counts as success, otherwise JSON `code/message` is surfaced;
 - the HTTP client has a 20s backstop and reads at most 1 MiB of response body;
 - every error path goes through `redactURL`: `?key=****`, `/hook/****`; `*url.Error` is unwrapped by `unwrapURLError` (the outer string contains the complete URL).
 
@@ -200,7 +214,7 @@ print all errors after sorting them as strings
 
 ## 10. Test strategy
 
-- `notify`: `httptest` stands up a fake webhook, asserting the request body (`msgtype`, markdown content, card header), the error-code branches, the Feishu card→text fallback (asserting two requests), and that `Redacted` does not leak;
+- `notify`: `httptest` stands up a fake webhook, asserting the request body (`msgtype`, markdown content, card header), the error-code branches, the Feishu card→text fallback (asserting two requests), DingTalk signing/timestamp/errcode, Slack `ok` assertion, Discord embed/2xx/error JSON, prefix parsing for all five channels, and that `Redacted` does not leak;
 - root package `message`: `ExecuteWith`'s exit code/start failure/empty argv, `Report`'s field mapping, `SendAll`'s index alignment, `PrintDryRun`'s dual-channel rendering, the quoting cases of `JoinCommand/ShellQuote` (spaces, empty string, single quote, shell metacharacters);
 - `cmd/message`: only tests the CLI wiring — `-version`, `-h`, no command, unknown option, arguments after `--` belonging to the child, exit-code passthrough, `-dry-run` output of the dual-channel rendering (buffers instead of real stdio, no network);
 - CI runs `gofmt -l` + `go vet` + `go test -race`;
@@ -231,9 +245,12 @@ message/
 ├── daemon_windows.go      # detached process group / hidden window attributes
 ├── jobs_test.go           # Job registry unit tests
 ├── notify/                # public notification package: model/rendering/parsing/protocol (was internal/notify)
-│   ├── notify.go
+│   ├── notify.go           # model, ParseRobots, HTTP transport, redaction
 │   ├── wecom.go
 │   ├── feishu.go
+│   ├── dingtalk.go         # DingTalk markdown + optional HMAC-SHA256 signing
+│   ├── slack.go            # Slack mrkdwn incoming webhook
+│   ├── discord.go          # Discord embed channel webhook
 │   └── notify_test.go
 ├── go.mod                 # module github.com/taylor840326/message
 ├── docs/
@@ -270,7 +287,7 @@ Dependency direction: `cmd/message` → `message` → `notify`; none of them imp
 ### 11.4 Language policy
 
 - **Code and runtime text are English**: comments, log lines, debug output and every user-facing string — the field labels `Command`, `Started`, `Finished`, `Duration`, `Exit code`, `Host`, `Note`, the three titles (`✅ Command completed`, `⚠️ Command interrupted (signal: killed)`, `❌ Command failed (exit code 7)`), usage text and error messages — are English both in code and in `-dry-run` output.
-- **The `notify` package keeps the Chinese aliases only as accepted input**: `ParseRobots` still understands `企业微信` and `飞书` inside `MESSAGE_ROBOT` because existing credentials and CI variables may already use them; they are parsed input, never emitted output.
+- **The `notify` package keeps the Chinese aliases only as accepted input**: `ParseRobots` still understands `企业微信`, `飞书` and `钉钉` inside `MESSAGE_ROBOT` because existing credentials and CI variables may already use them; they are parsed input, never emitted output.
 - **Docs are English-primary with a mirror**: `docs/` is the English primary and `docs/zh-CN/` mirrors it file by file, each page opening with a `English | [简体中文](zh-CN/...)` language line.
 - **README is English with a language selector**: `README.md` is English and links to the Simplified Chinese `README.zh-CN.md`.
 - **Commits are English**: git commit messages are written in English as well, matching the language of the code they describe.

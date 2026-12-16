@@ -54,6 +54,18 @@ Constraints:
 - **Scope of job tracking (R12)**: only commands started by `message` are tracked — this is a job registry, not a general-purpose process scanner; the record uses the child PID as id, so PID reuse can at worst mislabel a job's liveness (never hide an unrelated process).
 - **Background mode is a thin wrapper (R13)**: `-d` only detaches the process (setsid on Unix, detached process group on Windows); it adds no scheduling, queueing, retries, auto-restart or log rotation. Job records and daemon logs live under `MESSAGE_STATE_DIR` (default `~/.message`) and can be removed manually.
 
+### 2.3 Additional requirements: DingTalk, Slack and Discord channels
+
+| # | Additional requirement | Interpretation | Acceptance point |
+| --- | --- | --- | --- |
+| R14 | Add DingTalk, Slack and Discord as notification channels | All five channels share the same `Message` model and concurrent delivery; DingTalk posts markdown and supports optional HMAC-SHA256 signing, Slack posts mrkdwn text to an incoming webhook, Discord posts a coloured embed to a channel webhook | `MESSAGE_ROBOT=dingtalk:<token>:<secret>,slack:<url>,discord:<url>` delivers concurrently; HTTP status / business error codes are reported; secrets stay redacted; `-dry-run` renders all configured channels |
+
+Constraints:
+
+- **Pure outbound notifications**: no bidirectional bots, no callback/receive endpoints, no interactive commands;
+- **Zero third-party dependencies**: still standard library only;
+- **Unified `MESSAGE_ROBOT` prefix configuration**: `dingtalk:` / `slack:` / `discord:` follow the same `channel:value` grammar as `wecom:` / `feishu:` (Slack and Discord values must be full webhook URLs; DingTalk accepts token / token:secret / full URL / URL|secret; bare webhook URLs are auto-detected by host).
+
 ## 3. Implicit requirements (not written by the user, but a wrapper must have them)
 
 These are the behavioural contracts of `time`-style tools; skipping them means breaking the user's script:
@@ -75,7 +87,7 @@ Explicitly out of scope, so that the thin shim does not grow into a platform:
 - **No task scheduler**: no queueing, no retries, no auto-restart, no dependency graph; `-d` starts one background job and records it, nothing more;
 - **No general-purpose process scanner / no log collection or upload**: job tracking covers only commands started by `message`; daemon output is written to a local per-job log file (never uploaded), and those logs are not rotated (the Feishu text fallback still does not carry command output);
 - **No multi-level notification strategy** (one message at the end only; no different groups for success vs failure);
-- **No Feishu signature verification** (robots must have "signature verification" disabled, see README);
+- **No Feishu signature verification** (robots must have "signature verification" disabled, see README); DingTalk signing is supported, but Slack/Discord interactive bots, callbacks and inbound messages are out of scope;
 - **Does not take over shell semantics**: pipes, redirections and globs are not parsed — that is the shell's job, and `message` only receives the already-expanded argv.
 
 ## 5. Acceptance criteria
@@ -90,6 +102,8 @@ Every item below can be re-checked in the corresponding place in this repository
 - [x] With both configured they are sent concurrently, and a failure in one channel does not affect the other
 - [x] `MESSAGE_ROBOT=garbage` reports an error and skips pushing; the command still runs normally and the exit code is unchanged
 - [x] `-dry-run` prints the final rendering of both channels and makes no network requests
+- [x] DingTalk, Slack and Discord endpoints are parsed from `MESSAGE_ROBOT` prefixes; DingTalk signing adds `timestamp` + HMAC-SHA256 `sign`; Slack/Discord require full URLs
+- [x] Unit tests cover DingTalk/Slack/Discord success, protocol errors, redaction, and `-dry-run` rendering
 - [x] After pushing `v0.1.0` the Release page has 6 platform artifacts and `checksums.txt`, all checksums pass
 - [x] The darwin-arm64 binary downloaded from the Release prints `message v0.1.0` for `--version`
 - [x] The layout is `cmd/message/main.go` + root package `message`, and no `internal/` exists in the repository

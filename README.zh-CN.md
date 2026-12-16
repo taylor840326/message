@@ -2,10 +2,11 @@
 
 [English](README.md) | 简体中文
 
-`message` 是一个用 Go 写的小工具：像 `time(1)` 一样把它放在命令前面，命令结束后把执行结果推送到**企业微信**和/或**飞书**群机器人。
+`message` 是一个用 Go 写的小工具：像 `time(1)` 一样把它放在命令前面，命令结束后把执行结果推送到**企业微信**、**飞书**、**钉钉**、**Slack** 和/或 **Discord** 群机器人 / Webhook。
 
 ```console
 $ MESSAGE_ROBOT=wecom:<key>,feishu:<token> message -- make -j8
+$ MESSAGE_ROBOT=dingtalk:<token>:<secret>,slack:<webhook-url>,discord:<webhook-url> message -- make -j8
 ```
 
 命令的输出会原样透传到终端（stdout/stderr 不截获），`message` 自身的退出码与被执行命令完全一致，因此可以直接放进脚本、CI、crontab 里，不影响原有判断逻辑。
@@ -13,7 +14,7 @@ $ MESSAGE_ROBOT=wecom:<key>,feishu:<token> message -- make -j8
 ## 特性
 
 - 命令执行完毕后推送：命令及参数、开始时间、完成时间、耗时、退出码、主机名、特殊说明
-- 企业微信（markdown 消息 + 红色/绿色标题）与飞书（交互式卡片，卡片被禁用时自动回退纯文本）
+- 企业微信（markdown 消息 + 红色/绿色标题）、飞书（交互式卡片，卡片被禁用时自动回退纯文本）、钉钉（markdown 消息，可选 HMAC-SHA256 加签）、Slack（Incoming Webhook，mrkdwn）与 Discord（频道 Webhook，彩色 embed）
 - 运行时**零第三方依赖**，单个静态二进制
 - 多平台交叉编译：Linux / macOS / Windows × amd64 / arm64（GitHub Actions 打 tag 自动发布）
 - 推送失败只打印到 stderr，不改变命令本身的退出码
@@ -89,7 +90,7 @@ $ message -- ls --version   # --version 属于 ls
 
 ```console
 # 1) 渠道:token（推荐）
-MESSAGE_ROBOT=wecom:<企业微信key>,feishu:<飞书token>
+MESSAGE_ROBOT=wecom:<企业微信key>,feishu:<飞书token>,dingtalk:<token>:<secret>,slack:<slack-webhook-url>,discord:<discord-webhook-url>
 
 # 2) 等号形式，用分号分隔
 MESSAGE_ROBOT="wecom=<key>;feishu=<token>"
@@ -100,9 +101,12 @@ MESSAGE_ROBOT='{"wecom":"<key>","feishu":"<token>"}'
 # 4) 直接给完整 webhook 地址（适合网关/代理转发）
 MESSAGE_ROBOT="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>"
 MESSAGE_ROBOT="https://open.feishu.cn/open-apis/bot/v2/hook/<token>"
+MESSAGE_ROBOT="https://oapi.dingtalk.com/robot/send?access_token=<token>"
+MESSAGE_ROBOT="https://hooks.slack.com/services/T000/B000/XXXX"
+MESSAGE_ROBOT="https://discord.com/api/webhooks/<id>/<token>"
 ```
 
-渠道前缀支持 `wecom` / `wx` / `qywx` / `企业微信` 与 `feishu` / `lark` / `fs` / `飞书`。不带前缀的裸 token 无法判断渠道，会直接报错。
+渠道前缀支持 `wecom` / `wx` / `qywx` / `企业微信`、`feishu` / `lark` / `fs` / `飞书`、`dingtalk` / `ding` / `钉钉`、`slack`、`discord`。Slack 与 Discord 必须填完整 Webhook URL（`slack:<url>`、`discord:<url>`，或直接给 URL 自动识别）。钉钉支持 `<access-token>`、`<access-token>:<sign-secret>`、完整 Webhook URL、或 `<完整URL>|<sign-secret>`；带 signing secret 时自动附加 HMAC-SHA256 的 `timestamp` 与 `sign` 查询参数。不带前缀的裸 token 无法判断渠道，会直接报错。
 
 ### 推送效果
 
@@ -117,7 +121,7 @@ Host: builder-01
 Note: nightly build
 ```
 
-命令失败时标题变成 `❌ Command failed (exit code N)`，飞书卡片标题变红；命令被杀掉时是 `⚠️ Command interrupted (signal: killed)`。推送文案默认英文，渠道别名（`企业微信` / `飞书`）仍可作为输入兼容。
+命令失败时标题变成 `❌ Command failed (exit code N)`，飞书卡片标题变红；命令被杀掉时是 `⚠️ Command interrupted (signal: killed)`。Slack 使用 mrkdwn（`*加粗*`、反引号命令）；Discord 渲染彩色 embed（绿色成功 / 橙色中断 / 红色失败）。推送文案默认英文，渠道别名（`企业微信` / `飞书` / `钉钉`）仍可作为输入兼容。
 
 ### 退出码
 
@@ -210,6 +214,11 @@ func main() {
 
 - 企业微信：群聊 → 右上角 `...` → 群机器人 → 添加 → 复制 Webhook 里的 `key`。
 - 飞书：群设置 → 群机器人 → 添加自定义机器人 → 复制 Webhook 地址里最后一段（去掉 `https://open.feishu.cn/open-apis/bot/v2/hook/`）。若机器人开了「签名校验」，本工具不负责签名，请在机器人设置里关闭，或改用免签名的自定义机器人。
+- 钉钉：群设置 → 机器人 → 添加机器人 → 复制 Webhook 地址（开启「加签」时同时复制 secret；关键词或 IP 白名单安全设置无需在 `message` 里额外配置）。用 `dingtalk:<access-token>:<sign-secret>` 或 `<url>|<sign-secret>` 启用加签。
+- Slack：为频道创建 Incoming Webhook（Slack app → Incoming Webhooks → Add New Webhook to Workspace），使用完整 URL，带 `slack:` 前缀或直接粘贴 URL。
+- Discord：频道设置 → 集成 → Webhook → 创建 Webhook，复制 Webhook URL，带 `discord:` 前缀或直接粘贴 URL。
+
+所有渠道都是纯出站 HTTP POST 通知：`message` 不运行 Bot、不接收回调消息、不接受交互命令。
 
 ## 本地开发
 

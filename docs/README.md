@@ -2,7 +2,7 @@ English | [简体中文](zh-CN/README.md)
 
 # message documentation
 
-`message` is a command wrapper modeled after `time(1)`: after the command finishes, it pushes the command and its arguments, the start time, the finish time, and a note to a WeCom group robot and/or a Feishu group robot.
+`message` is a command wrapper modeled after `time(1)`: after the command finishes, it pushes the command and its arguments, the start time, the finish time, and a note to a group robot / webhook: WeCom, Feishu, DingTalk, Slack and/or Discord.
 
 | Document | Contents | Who it is for |
 | --- | --- | --- |
@@ -31,6 +31,7 @@ Note: daily build
 
 - The command's stdout/stderr pass through to the terminal unchanged, and `message` exits with the same code as the wrapped command
 - A failed push is written only to stderr and never changes the exit code
+- Supported channels: WeCom, Feishu, DingTalk (optional signing), Slack and Discord — all pure outbound HTTP POST notifications with zero third-party dependencies
 - Zero third-party dependencies at runtime, a single binary; pushing a `v*` tag automatically publishes artifacts for 6 platforms
 - The layout is `cmd/message` + the root package `message` + the public `notify` package, and it can be imported as a Go library (see README "Using as a library")
 - Every command is tracked locally (`message -ps` / `-status <id>`), and `message -d -- cmd` runs a command detached with a per-job log

@@ -21,10 +21,10 @@ This document answers "how the code is organized, how it is extended, and how it
 │ stderr → terminal │     │ Endpoint.Send(ctx)                           │
 └───────────────────┘     └──────────┬───────────────────────┬───────────┘
                                      ▼                       ▼
-                            ┌─────────────────┐     ┌─────────────────┐
-                            │  WeCom webhook  │     │  Feishu webhook │
-                            │    ?key=<key>   │     │  /hook/<token>  │
-                            └─────────────────┘     └─────────────────┘
+        ┌───────────────┬───────────────┬───────────────┬───────────────┐
+        ▼               ▼               ▼               ▼               ▼
+    WeCom webhook   Feishu webhook  DingTalk webhook  Slack webhook  Discord webhook
+    ?key=<key>      /hook/<token>   robot/send?...    /services/...  /api/webhooks/...
 ```
 
 The two data flows meet in `message.Main`. `notify` knows nothing about "how the command was run", `message` knows nothing about "how the message is sent", and `cmd/message` knows nothing at all—it only hands the process's stdio and exit code to `message.Main`. This is the project's only layering.
@@ -57,7 +57,10 @@ message/
 │   ├── notify.go                # model, rendering, config parsing, HTTP transport, redaction
 │   ├── wecom.go                 # WeCom protocol (markdown message)
 │   ├── feishu.go                # Feishu protocol (card + text fallback)
-│   └── notify_test.go           # httptest protocol tests
+│   ├── dingtalk.go              # DingTalk markdown + optional HMAC-SHA256 signing
+│   ├── slack.go                 # Slack mrkdwn incoming webhook
+│   ├── discord.go               # Discord embed channel webhook
+│   └── notify_test.go           # httptest protocol tests for all five channels
 ├── go.mod                       # module github.com/taylor840326/message, go 1.22, zero dependencies
 ├── docs/                        # English documentation (this document set)
 │   └── zh-CN/                   # Simplified Chinese mirror (same structure)
@@ -88,8 +91,8 @@ func (r Result) Duration() time.Duration
 func (r Result) Succeeded() bool
 
 // package notify (public notification package)
-type Kind string                    // "wecom" | "feishu"
-const (KindWeCom, KindFeishu)
+type Kind string                    // "wecom" | "feishu" | "dingtalk" | "slack" | "discord"
+const (KindWeCom, KindFeishu, KindDingTalk, KindSlack, KindDiscord)
 
 type Endpoint struct {              // one configured robot
 	Kind Kind
@@ -109,8 +112,8 @@ type Message struct {               // complete result of one command execution
 ```
 
 - Boundary between `Result` and `notify.Message`: `Result` is the "execution fact", `Message` is the "rendering input"; `Report(res, note)` performs one explicit conversion so the two packages never import each other.
-- `Endpoint.Key` has two forms (bare key / full URL), normalized by `webhookURL()`, so upper layers do not need to distinguish them.
-- `Message` is an immutable DTO: `Send` only reads it, and all three rendering methods derive from it, guaranteeing that "WeCom / Feishu / dry-run all see the same facts".
+- `Endpoint.Key` holds a bare key/token, a `token:secret` pair (DingTalk), or a full webhook URL, normalized by `webhookURL()`; DingTalk signing is applied in its own sender, and Slack/Discord require a full URL at parse time.
+- `Message` is an immutable DTO: `Send` only reads it, and every rendering method (Text/Markdown/CardBody plus SlackMarkdown/discordEmbed) derives from the same `fields()`, guaranteeing that all channels and dry-run see the same facts.
 
 Job registry (root package):
 
@@ -245,15 +248,15 @@ Version injection chain: `git tag` → `GITHUB_REF_NAME` → `-X github.com/tayl
 
 ## 8. Extension points
 
-Adding a channel (for example DingTalk/Telegram) touches a fixed set of five places:
+Five channels (WeCom, Feishu, DingTalk, Slack, Discord) already exist; adding another (for example Telegram) touches a fixed set of five places:
 
 1. `notify.go`: add a constant to `Kind`;
-2. `notify.go`: branches in `normalizeKind` / `kindFromURL` / `webhookURL` / `Name` / `Send`;
-3. add `notify/<vendor>.go`: implement `send<X>(ctx, Message) error`, following the convention "any non-200 response or non-zero business error code is an error";
-4. `notify_test.go`: cover both the success and error-code paths with httptest;
+2. `notify.go`: branches in `normalizeKind` / `kindFromURL` / `webhookURL` / `kindName` / `Send` (and redaction if the key carries a URL secret);
+3. add `notify/<vendor>.go`: implement `send<X>(ctx, Message) error` (and channel-specific rendering), following the convention "any non-200 response or non-zero business error code is an error";
+4. `notify_test.go`: cover success, error-code paths, parsing and redaction with httptest;
 5. README/docs: environment-variable format and protocol description.
 
-Adding a message field: add the field to `Message` → insert it at the right position in `fields()` → all three renderings pick it up automatically → add rendering unit tests. **Do not** assemble fields separately in `wecom.go`/`feishu.go`, or the three renderings will drift.
+Adding a message field: add the field to `Message` → insert it at the right position in `fields()` → all renderings pick it up automatically → add rendering unit tests. **Do not** assemble fields separately in `wecom.go`/`feishu.go`, or the three renderings will drift.
 
 Adding a CLI option: `fs.Bool/Duration` in `message.Main` (`cmd/message` only wires things up and holds no flags), and keep the behavior "stop at the first non-option argument" (design D11).
 
@@ -326,3 +329,11 @@ The same English-first policy applies here: new code comments and user-visible s
 | Asset checksums | `gh release download v0.3.0 --repo taylor840326/message` then `shasum -a 256 -c checksums.txt` | all 6 files `OK` |
 | Version injection | `./message-v0.3.0-darwin-arm64 -version` | `message v0.3.0` |
 | Job tracking + `-d` | `MESSAGE_STATE_DIR=<tmp> ./message-v0.3.0-darwin-arm64 -dry-run -quiet -- sh -c 'echo fg'` then `-ps`; `-d -dry-run -- sh -c 'echo bg; sleep 0.5; exit 4'` then `-ps` | foreground record `completed`/0; background record first `running`, later `failed`/4 with log path; log contains output |
+
+### 9.7 DingTalk / Slack / Discord channels (local verification, no release yet)
+
+| Check | Command / run | Result |
+| --- | --- | --- |
+| Format / static analysis / unit tests | `make check` | all 3 packages pass (new DingTalk/Slack/Discord protocol, parse, redaction, signing and dry-run tests) |
+| Cross-compile | `GOOS=linux GOARCH=amd64 go build ./...` / `GOOS=windows GOARCH=amd64 go build ./...` | pass (no platform-specific code added) |
+| Draft rendering | `MESSAGE_ROBOT=dingtalk:demo:sec,slack:https://hooks.slack.com/services/T/B/S,discord:https://discord.com/api/webhooks/1/T message -dry-run -- sh -c 'echo ok'` | renders plain text for all three, markdown sections for DingTalk and Slack, no secret printed |

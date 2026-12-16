@@ -21,10 +21,10 @@
 │ stderr 直连终端│        │  Endpoint.Send(ctx)                          │
 └───────────────┘        └───────┬───────────────────────┬──────────────┘
                                  ▼                       ▼
-                        ┌────────────────┐      ┌────────────────┐
-                        │ 企业微信 webhook│      │  飞书 webhook  │
-                        │ ?key=<key>     │      │ /hook/<token>  │
-                        └────────────────┘      └────────────────┘
+   ┌──────────────┬──────────────┬──────────────┬──────────────┬──────────────┐
+   ▼              ▼              ▼              ▼              ▼
+企业微信 webhook 飞书 webhook  钉钉 webhook   Slack webhook  Discord webhook
+ ?key=<key>     /hook/<token> robot/send?... /services/...  /api/webhooks/...
 ```
 
 两条数据流在 `message.Main` 里交汇，`notify` 完全不知道「命令是怎么跑的」，`message` 也完全不知道「消息是怎么发出去的」，`cmd/message` 什么都不知道——它只把进程的 stdio 与退出码交给 `message.Main`。这是本项目的唯一分层。
@@ -55,7 +55,10 @@ message/
 │   ├── notify.go                # 模型、渲染、配置解析、HTTP 传输、脱敏
 │   ├── wecom.go                 # 企业微信协议（markdown 消息）
 │   ├── feishu.go                # 飞书协议（卡片 + 文本回退）
-│   └── notify_test.go           # httptest 协议测试
+│   ├── dingtalk.go              # 钉钉 markdown + 可选 HMAC-SHA256 加签
+│   ├── slack.go                 # Slack mrkdwn Incoming Webhook
+│   ├── discord.go               # Discord embed 频道 Webhook
+│   └── notify_test.go           # 五渠道 httptest 协议测试
 ├── go.mod                       # module github.com/taylor840326/message，go 1.22，零依赖
 ├── docs/                        # 英文主文档（本页的中文镜像在 docs/zh-CN/）
 ├── .github/workflows/
@@ -85,8 +88,8 @@ func (r Result) Duration() time.Duration
 func (r Result) Succeeded() bool
 
 // package notify（公开通知包）
-type Kind string                    // "wecom" | "feishu"
-const (KindWeCom, KindFeishu)
+type Kind string                    // "wecom" | "feishu" | "dingtalk" | "slack" | "discord"
+const (KindWeCom, KindFeishu, KindDingTalk, KindSlack, KindDiscord)
 
 type Endpoint struct {              // 一个已配置的机器人
 	Kind Kind
@@ -106,8 +109,8 @@ type Message struct {               // 一次命令执行的完整结果
 ```
 
 - `Result` 与 `notify.Message` 的边界：`Result` 是「执行事实」，`Message` 是「渲染输入」；`Report(res, note)` 做一次显式转换，避免两个包互相 import；
-- `Endpoint.Key` 两种形态（裸 key / 完整 URL）由 `webhookURL()` 归一，上层无需区分；
-- `Message` 是不可变的 DTO：`Send` 只读，三种渲染方法都由它派生，保证「企业微信/飞书/dry-run 看到的是同一份事实」。
+- `Endpoint.Key` 保存裸 key/token、`token:secret`（钉钉）或完整 webhook URL，由 `webhookURL()` 归一；钉钉加签在其发送器内处理，Slack/Discord 在解析时就要求完整 URL；
+- `Message` 是不可变的 DTO：`Send` 只读，所有渲染方法（Text/Markdown/CardBody 以及 SlackMarkdown/discordEmbed）都由同一个 `fields()` 派生，保证所有渠道与 dry-run 看到的是同一份事实。
 
 任务登记表（根包）：
 
@@ -240,12 +243,12 @@ message（前台）：写 Job{running} → ExecuteWith → 更新 Job{completed|
 
 ## 8. 扩展点
 
-新增一个渠道（例如钉钉/Telegram），改动面固定在五处：
+新增一个渠道（仓库里已有企业微信/飞书/钉钉/Slack/Discord），改动面固定在五处：
 
 1. `notify.go`：`Kind` 增加常量；
-2. `notify.go`：`normalizeKind` / `kindFromURL` / `webhookURL` / `Name` / `Send` 分支；
-3. 新增 `notify/<vendor>.go`：实现 `send<X>(ctx, Message) error`，遵循「非 200 或业务错误码非 0 即报错」的约定；
-4. `notify_test.go`：httptest 覆盖成功与错误码两条路径；
+2. `notify.go`：`normalizeKind` / `kindFromURL` / `webhookURL` / `kindName` / `Send` 分支（key 带 URL secret 时同步更新脱敏）；
+3. 新增 `notify/<vendor>.go`：实现 `send<X>(ctx, Message) error`（以及该渠道专用渲染），遵循「非 200 或业务错误码非 0 即报错」的约定；
+4. `notify_test.go`：httptest 覆盖成功、错误码、解析与脱敏；
 5. README/docs：环境变量写法与协议说明。
 
 新增消息字段：在 `Message` 加字段 → `fields()` 插入位置 → 三种渲染自动生效 → 补渲染单测。**不要**在 `wecom.go`/`feishu.go` 里各自拼字段，否则三种渲染会漂移。
@@ -320,3 +323,11 @@ message（前台）：写 Job{running} → ExecuteWith → 更新 Job{completed|
 | 产物校验 | `gh release download v0.3.0 --repo taylor840326/message` 后 `shasum -a 256 -c checksums.txt` | 6 个文件全 `OK` |
 | 版本注入 | `./message-v0.3.0-darwin-arm64 -version` | `message v0.3.0` |
 | 任务跟踪 + `-d` | `MESSAGE_STATE_DIR=<tmp> ./message-v0.3.0-darwin-arm64 -dry-run -quiet -- sh -c 'echo fg'` 后 `-ps`；`-d -dry-run -- sh -c 'echo bg; sleep 0.5; exit 4'` 后 `-ps` | 前台记录 `completed`/0；后台记录先 `running`，随后 `failed`/4 且带日志路径；日志含输出 |
+
+### 9.7 钉钉 / Slack / Discord 渠道（本地验证，尚未发布）
+
+| 检查 | 命令 / 运行 | 结果 |
+| --- | --- | --- |
+| 格式 / 静态检查 / 单测 | `make check` | 3 个包全绿（新增钉钉/Slack/Discord 协议、解析、脱敏、加签与 dry-run 测试） |
+| 交叉编译 | `GOOS=linux GOARCH=amd64 go build ./...` / `GOOS=windows GOARCH=amd64 go build ./...` | 通过（未新增平台相关代码） |
+| dry-run 渲染 | `MESSAGE_ROBOT=dingtalk:demo:sec,slack:https://hooks.slack.com/services/T/B/S,discord:https://discord.com/api/webhooks/1/T message -dry-run -- sh -c 'echo ok'` | 三个渠道均渲染纯文本，钉钉与 Slack 带 markdown 段，未打印 secret |

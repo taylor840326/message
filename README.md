@@ -2,10 +2,11 @@
 
 English | [简体中文](README.zh-CN.md)
 
-`message` is a small Go tool: put it in front of a command like `time(1)`, and when the command finishes it pushes the result to **WeCom** and/or **Feishu** group robots.
+`message` is a small Go tool: put it in front of a command like `time(1)`, and when the command finishes it pushes the result to **WeCom**, **Feishu**, **DingTalk**, **Slack** and/or **Discord** group robots / webhooks.
 
 ```console
 $ MESSAGE_ROBOT=wecom:<key>,feishu:<token> message -- make -j8
+$ MESSAGE_ROBOT=dingtalk:<token>:<secret>,slack:<webhook-url>,discord:<webhook-url> message -- make -j8
 ```
 
 The command's output passes straight through to the terminal (stdout/stderr are not captured), and `message`'s exit code is exactly the wrapped command's, so it drops into scripts, CI and crontab without changing existing logic.
@@ -13,7 +14,7 @@ The command's output passes straight through to the terminal (stdout/stderr are 
 ## Features
 
 - Pushes once the command finishes: command line, start/finish time, duration, exit code, host name, extra note
-- WeCom (markdown message with a red/green header) and Feishu (interactive card, automatically falling back to plain text when cards are disabled)
+- WeCom (markdown message with a red/green header), Feishu (interactive card, automatically falling back to plain text when cards are disabled), DingTalk (markdown message, optional HMAC-SHA256 signing), Slack (incoming webhook, mrkdwn) and Discord (channel webhook, coloured embed)
 - **Zero third-party dependencies** at runtime, a single static binary
 - Cross-compiled for Linux / macOS / Windows × amd64 / arm64 (a tag triggers GitHub Actions to build the release)
 - A failed delivery only prints to stderr and never changes the command's exit code
@@ -87,7 +88,7 @@ Options:
 
 ```console
 # 1) channel:token (recommended)
-MESSAGE_ROBOT=wecom:<wecom-key>,feishu:<feishu-token>
+MESSAGE_ROBOT=wecom:<wecom-key>,feishu:<feishu-token>,dingtalk:<token>:<secret>,slack:<slack-webhook-url>,discord:<discord-webhook-url>
 
 # 2) key=value pairs separated by semicolons
 MESSAGE_ROBOT="wecom=<key>;feishu=<token>"
@@ -98,9 +99,12 @@ MESSAGE_ROBOT='{"wecom":"<key>","feishu":"<token>"}'
 # 4) a full webhook URL (useful behind a gateway or proxy)
 MESSAGE_ROBOT="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>"
 MESSAGE_ROBOT="https://open.feishu.cn/open-apis/bot/v2/hook/<token>"
+MESSAGE_ROBOT="https://oapi.dingtalk.com/robot/send?access_token=<token>"
+MESSAGE_ROBOT="https://hooks.slack.com/services/T000/B000/XXXX"
+MESSAGE_ROBOT="https://discord.com/api/webhooks/<id>/<token>"
 ```
 
-Channel prefixes accept `wecom` / `wx` / `qywx` / `企业微信` and `feishu` / `lark` / `fs` / `飞书`. A bare token without a prefix is rejected on purpose: guessing the vendor could deliver to the wrong robot.
+Channel prefixes accept `wecom` / `wx` / `qywx` / `企业微信`, `feishu` / `lark` / `fs` / `飞书`, `dingtalk` / `ding` / `钉钉`, `slack`, `discord`. Slack and Discord require a full webhook URL (`slack:<url>`, `discord:<url>`, or the bare URL which is auto-detected). DingTalk accepts `<access-token>`, `<access-token>:<sign-secret>`, a full webhook URL, or `<full webhook URL>|<sign-secret>`; the optional signing secret enables the HMAC-SHA256 `timestamp`+`sign` query parameters. A bare token without a prefix is rejected on purpose: guessing the vendor could deliver to the wrong robot.
 
 ### Rendered notification
 
@@ -115,7 +119,7 @@ Host: builder-01
 Note: nightly build
 ```
 
-When the command fails the title becomes `❌ Command failed (exit code N)` and the Feishu card header turns red; when the command is killed by a signal the title is `⚠️ Command interrupted (signal: killed)`.
+When the command fails the title becomes `❌ Command failed (exit code N)` and the Feishu card header turns red; when the command is killed by a signal the title is `⚠️ Command interrupted (signal: killed)`. Slack uses its mrkdwn dialect (`*bold*`, inline-code command); Discord renders a coloured embed (green success / orange interrupted / red failure).
 
 ### Exit codes
 
@@ -208,6 +212,11 @@ The `notify` package exposes `ParseRobots`, `Message.Text/Markdown/CardBody` and
 
 - WeCom: group chat → `...` in the top-right corner → Group Robot → Add → copy the `key` from the webhook URL.
 - Feishu: group settings → Bots → Add Custom Bot → copy the last segment of the webhook URL (everything after `https://open.feishu.cn/open-apis/bot/v2/hook/`). If the bot enables signature verification, note that this tool does not sign requests: disable the signature in the bot settings, or use a custom bot that does not require it.
+- DingTalk: group settings → Group Robot → Add → copy the webhook URL (and the signing secret if you enable "signature" security; keyword or IP security needs no extra configuration in `message`). Use `dingtalk:<access-token>:<sign-secret>` or `<url>|<sign-secret>` to enable signing.
+- Slack: create an Incoming Webhook for the channel (Slack app → Incoming Webhooks → Add New Webhook to Workspace) and use the full URL with the `slack:` prefix or bare.
+- Discord: channel settings → Integrations → Webhooks → Create Webhook, copy the webhook URL and use it with the `discord:` prefix or bare.
+
+All channels are pure outbound HTTP POST notifications: `message` does not run a bot, receive callbacks or accept interactive commands.
 
 ## Local development
 
