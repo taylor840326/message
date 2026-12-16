@@ -64,6 +64,11 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -78,9 +83,34 @@ jobs:
           sha256sum * > checksums.txt
           cat checksums.txt
 
+      - name: Generate release notes
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          prev=$(git tag --list 'v*' --sort=-version:refname | grep -v "^${version}$" | head -n 1)
+          {
+            echo "## ${version}"
+            echo
+            echo "## What's Changed"
+            if [ -n "${prev}" ]; then
+              git log --no-merges --reverse --format='- %s (%h)' "${prev}..${version}"
+              echo
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${prev}...${version}"
+            else
+              git log --no-merges --reverse --format='- %s (%h)' "${version}"
+              echo
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/commits/${version}"
+            fi
+            echo
+            echo "## Assets"
+            echo
+            echo "Six platform archives (Linux/macOS/Windows × amd64/arm64) plus \`checksums.txt\` (SHA-256)."
+          } > release-notes.md
+          cat release-notes.md
+
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
-          generate_release_notes: true
+          body_path: release-notes.md
           fail_on_unmatched_files: true
