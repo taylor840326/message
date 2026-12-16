@@ -310,3 +310,13 @@ message（前台）：写 Job{running} → ExecuteWith → 更新 Job{completed|
 | 前台任务记录 | `MESSAGE_STATE_DIR=<tmp> message -dry-run -quiet -- sh -c 'echo fg'` 后执行 `-ps` | `completed`、退出码 0、记录命令行、日志 `-` |
 | 后台模式 | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo MESSAGE_BODY=demo message -d -dry-run -- sh -c 'echo hi-from-daemon; sleep 2; exit 3'` | 父进程立即返回并打印任务 id + 日志路径；`-ps` 立即显示 `running`，2 秒后显示 `failed`/`3`/`2s`；日志包含命令输出与完整英文 dry-run 渲染；`-status` 结束时显示 failed/退出码 3/结束时间 |
 | stale 检测 | 单测 `TestListJobsMarksStale`（用 `sh -c exit 0` 取得的死 PID） | 记录变为 `stale`，`Duration()` 为 0 |
+
+### 9.6 v0.3.0（任务跟踪与后台模式）
+
+| 检查项 | 命令 / 运行 | 结果 |
+| --- | --- | --- |
+| CI | push main 触发 run `49760017345` | success |
+| Release | push tag `v0.3.0` 触发 run `49760025327` | success，6 个产物 + `checksums.txt` |
+| 产物校验 | `gh release download v0.3.0 --repo taylor840326/message` 后 `shasum -a 256 -c checksums.txt` | 6 个文件全 `OK` |
+| 版本注入 | `./message-v0.3.0-darwin-arm64 -version` | `message v0.3.0` |
+| 任务跟踪 + `-d` | `MESSAGE_STATE_DIR=<tmp> ./message-v0.3.0-darwin-arm64 -dry-run -quiet -- sh -c 'echo fg'` 后 `-ps`；`-d -dry-run -- sh -c 'echo bg; sleep 0.5; exit 4'` 后 `-ps` | 前台记录 `completed`/0；后台记录先 `running`，随后 `failed`/4 且带日志路径；日志含输出 |

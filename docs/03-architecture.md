@@ -316,3 +316,13 @@ The same English-first policy applies here: new code comments and user-visible s
 | Foreground job record | `MESSAGE_STATE_DIR=<tmp> message -dry-run -quiet -- sh -c 'echo fg'` then `-ps` | `completed`, exit code 0, command recorded, log `-` |
 | Background mode | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo MESSAGE_BODY=demo message -d -dry-run -- sh -c 'echo hi-from-daemon; sleep 2; exit 3'` | parent returns immediately and prints job id + log path; `-ps` immediately shows `running`, 2 s later `failed`/`3`/`2s`; the log contains the command output and the full English dry-run rendering; `-status` at the end shows failed/exit code 3/end time |
 | Stale detection | unit test `TestListJobsMarksStale` (dead PID from `sh -c exit 0`) | record becomes `stale`, `Duration()` is 0 |
+
+### 9.6 v0.3.0 (job tracking and daemon mode)
+
+| Check | Command / run | Result |
+| --- | --- | --- |
+| CI | push main triggered run `49760017345` | success |
+| Release | push tag `v0.3.0` triggered run `49760025327` | success, 6 artifacts + `checksums.txt` |
+| Asset checksums | `gh release download v0.3.0 --repo taylor840326/message` then `shasum -a 256 -c checksums.txt` | all 6 files `OK` |
+| Version injection | `./message-v0.3.0-darwin-arm64 -version` | `message v0.3.0` |
+| Job tracking + `-d` | `MESSAGE_STATE_DIR=<tmp> ./message-v0.3.0-darwin-arm64 -dry-run -quiet -- sh -c 'echo fg'` then `-ps`; `-d -dry-run -- sh -c 'echo bg; sleep 0.5; exit 4'` then `-ps` | foreground record `completed`/0; background record first `running`, later `failed`/4 with log path; log contains output |
