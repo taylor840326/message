@@ -40,7 +40,7 @@ message/
 ├── message.go                   # package message：Version、usageText、Main（CLI 编排）
 ├── exec.go                      # Result、Execute/ExecuteWith、ExitStatus、Hostname
 ├── shell.go                     # JoinCommand、ShellQuote
-├── send.go                      # Report、SendAll、Notify、PrintDryRun
+├── send.go                      # Report、SendAll、SendFiles、Notify、PrintDryRun、PrintFileDryRun
 ├── jobs.go                      # 任务登记表（StateDir、SaveJob/ReadJob/ListJobs、stale 检测）
 ├── proc_unix.go                 # ProcessAlive：kill(pid, 0)
 ├── proc_windows.go              # ProcessAlive：OpenProcess + GetExitCodeProcess
@@ -57,7 +57,9 @@ message/
 │   ├── feishu.go                # 飞书协议（卡片 + 文本回退）
 │   ├── dingtalk.go              # 钉钉 markdown + 可选 HMAC-SHA256 加签
 │   ├── slack.go                 # Slack mrkdwn Incoming Webhook
-│   ├── discord.go               # Discord embed 频道 Webhook
+│   ├── discord.go               # Discord embed 频道 Webhook + multipart 文件上传
+│   ├── file.go                  # File、Endpoint.SendFile/SupportsFile/FileSupportError
+│   ├── file_test.go             # 文件上传协议/校验测试
 │   └── notify_test.go           # 五渠道 httptest 协议测试
 ├── go.mod                       # module github.com/taylor840326/message，go 1.22，零依赖
 ├── docs/                        # 英文主文档（本页的中文镜像在 docs/zh-CN/）
@@ -96,6 +98,16 @@ type Endpoint struct {              // 一个已配置的机器人
 	Key  string                     // 机器人 key/token，或整条 webhook URL
 }
 
+type File struct {                  // 要上传的本地文件
+	Path string
+	Name string
+	Size int64
+}
+
+func (e Endpoint) SupportsFile() bool
+func (e Endpoint) FileSupportError() error
+func (e Endpoint) SendFile(ctx context.Context, f File) error
+
 type Message struct {               // 一次命令执行的完整结果
 	Command  string
 	Host     string
@@ -111,6 +123,7 @@ type Message struct {               // 一次命令执行的完整结果
 - `Result` 与 `notify.Message` 的边界：`Result` 是「执行事实」，`Message` 是「渲染输入」；`Report(res, note)` 做一次显式转换，避免两个包互相 import；
 - `Endpoint.Key` 保存裸 key/token、`token:secret`（钉钉）或完整 webhook URL，由 `webhookURL()` 归一；钉钉加签在其发送器内处理，Slack/Discord 在解析时就要求完整 URL；
 - `Message` 是不可变的 DTO：`Send` 只读，所有渲染方法（Text/Markdown/CardBody 以及 SlackMarkdown/discordEmbed）都由同一个 `fields()` 派生，保证所有渠道与 dry-run 看到的是同一份事实。
+- `File` 是文件上传的对应模型：`Path` 必填，`Name` 缺省取 `filepath.Base(Path)`，`Size` 在 `os.Stat` 校验普通文件时填充。`SupportsFile()` 仅对企业微信与 Discord 为 true；`FileSupportError()` 给其他渠道返回明确原因，`SendFile` 对不支持的端点直接拒绝、不发请求。
 
 任务登记表（根包）：
 
@@ -189,6 +202,22 @@ message（前台）：写 Job{running} → ExecuteWith → 更新 Job{completed|
 
 任务登记失败（记录写不进去）只打印到 stderr，不阻塞命令执行，也不改变其退出码。
 
+### 4.5 文件发送（`-file`）
+
+```
+message -file path            notify.SendFiles                    webhook
+  ├ 校验普通文件                                                        │
+  ├ ParseRobots（MESSAGE_ROBOT）                                        │
+  ├ dry-run → PrintFileDryRun 后退出 0/1（不发请求）                    │
+  └ SendFiles（并发，每渠道独立 timeout context） ─────────────────────►│
+        ├ SupportsFile? 否 → FileSupportError → skipped 行              │
+        ├ 企业微信：upload_media（multipart `media`）→ media_id → msgtype=file │
+        └ Discord：multipart payload_json + files[0] → 2xx 即成功       │
+  ◄─ 下标对齐 []error → delivered/skipped/failed 行 → 退出 0/1          │
+```
+
+`-file` 是互斥模式，在 `-ps`/`-status` 之前处理：不启动命令、不写任务记录。仅当至少一个支持渠道发送成功且无支持渠道失败时退出 `0`；仅配置了不支持渠道时退出 `1`，并为每个渠道打印跳过原因。
+
 ## 5. 错误模型
 
 | 层 | 错误来源 | 处理方式 | 对用户可见性 |
@@ -201,6 +230,8 @@ message（前台）：写 Job{running} → ExecuteWith → 更新 Job{completed|
 | 渲染层 | JSON 编码失败 | 基本不可能（纯结构体）；失败计入该渠道错误 | stderr |
 | 任务登记层 | 状态目录不可写 / 记录写入失败 | 打印到 stderr，命令继续执行；`-ps`/`-status` 返回 `1` | stderr |
 | 后台层 | `-d` 启动 worker 失败 | 打印 `message: cannot start in background: ...`，退出 `1` | stderr |
+| 文件层 | 路径不存在/为目录/未设置 `MESSAGE_ROBOT`/`-file` 参数冲突 | 明确报错退出 `1`（参数冲突退出 `2`）；不支持渠道跳过并给出原因 | stderr |
+| 文件上传层 | 上传 HTTP/errcode 错误、企业微信超 20 MiB、渠道不支持 | 逐渠道错误/跳过打印；支持渠道失败或没有任何支持渠道时退出 `1` | stderr |
 
 原则：**错误只降级，不升级**——任何一层出错都不会改变「被包装命令」的语义。
 
@@ -213,6 +244,7 @@ message（前台）：写 Job{running} → ExecuteWith → 更新 Job{completed|
 | 供应链 | 依赖投毒 | 运行时零第三方依赖；CI 只使用官方 action（`actions/*`）与 `softprops/action-gh-release` |
 | 误发到错误机器人 | 裸 token 被猜成另一渠道 | 解析器拒绝无渠道前缀的 token（设计 D9） |
 | 任务记录与后台日志 | 命令行、输出与通知内容落盘 | 状态目录 `0700`、文件 `0600`；token 只存在于 `MESSAGE_ROBOT`，不会写入任务记录或日志（dry-run 渲染的内容本身不含 token） |
+| 上传文件内容 | 文件内容或 Webhook URL 误入日志/输出 | `-dry-run` 只打印文件名与大小、不打印内容；上传错误/跳过行经 `Endpoint.Redacted()`；只读取显式 `-file` 路径 |
 
 ## 7. 构建与发布架构
 
@@ -243,7 +275,7 @@ message（前台）：写 Job{running} → ExecuteWith → 更新 Job{completed|
 
 ## 8. 扩展点
 
-新增一个渠道（仓库里已有企业微信/飞书/钉钉/Slack/Discord），改动面固定在五处：
+新增一个渠道（仓库里已有企业微信/飞书/钉钉/Slack/Discord），改动面固定在五处（若该渠道的 Webhook 支持上传文件，还需同步 `notify/file.go` 的 `SupportsFile`/`SendFile`）：
 
 1. `notify.go`：`Kind` 增加常量；
 2. `notify.go`：`normalizeKind` / `kindFromURL` / `webhookURL` / `kindName` / `Send` 分支（key 带 URL secret 时同步更新脱敏）；
@@ -341,3 +373,14 @@ message（前台）：写 Job{running} → ExecuteWith → 更新 Job{completed|
 | 产物校验 | `gh release download v0.4.0 --repo taylor840326/message` 后 `shasum -a 256 -c checksums.txt` | 6 个文件全 `OK` |
 | 版本注入 | `./message-v0.4.0-darwin-arm64 -version` | `message v0.4.0` |
 | 新渠道渲染 | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=dingtalk:demo:sec,slack:https://hooks.slack.com/services/T/B/S,discord:https://discord.com/api/webhooks/1/T ./message-v0.4.0-darwin-arm64 -dry-run -- sh -c 'echo ok'` | 钉钉/Slack/Discord 纯文本及钉钉/Slack markdown 均渲染，未打印 secret |
+
+### 9.9 文件发送（`-file`，本地验证，尚未发布）
+
+| 检查项 | 命令 / 运行 | 结果 |
+| --- | --- | --- |
+| 格式 / vet / 单测 / race | `go build ./... && go test ./... && go vet ./... && go test -race ./... && gofmt -l .` | 3 个包全部通过（含 `notify/file_test.go` 与文件模式 CLI 测试） |
+| 交叉编译 | `GOOS=linux GOARCH=amd64 go build ./...` / `GOOS=windows GOARCH=amd64 go build ./...` | 通过 |
+| dry-run（混合渠道） | `MESSAGE_ROBOT='wecom:demo,feishu:tok,dingtalk:tok:sec,slack:https://hooks.slack.com/services/T/B/S,discord:https://discord.com/api/webhooks/1/T' message -dry-run -file report.txt` | 企业微信/Discord 打印 `File: report.txt` 与 `Size: 6 bytes`；飞书/钉钉/Slack 打印 `(unsupported)` 与原因；退出 `0`；未打印 secret |
+| dry-run（仅不支持渠道） | `MESSAGE_ROBOT='feishu:tok,dingtalk:tok:sec,slack:https://hooks.slack.com/services/T/B/S' message -dry-run -file report.txt` | 三个渠道均跳过并给出原因，退出 `1` |
+| 参数冲突 | `-file report.txt -d -- true` / `-file report.txt -ps` | 打印 `message: -file cannot be combined with -d, -ps or -status`，退出 `2` |
+| 文件缺失/目录 | `-file /tmp/no-such-file` / `-file /tmp` | stderr 明确报错，退出 `1` |

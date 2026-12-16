@@ -53,6 +53,7 @@ All six steps are exported public functions (see §11); the CLI merely strings t
 ```console
 message [options] <command> [args...]
 message [options] -- <command> [args...]
+message [options] -file <path>
 ```
 
 - `flag.FlagSet` stops parsing at the first non-option argument; everything after it (including `-x`) belongs to the child command;
@@ -69,6 +70,7 @@ message [options] -- <command> [args...]
 | `-d` | false | Run the command in a detached background worker and return immediately |
 | `-ps` | false | List jobs started by `message` (foreground and background) |
 | `-status` | "" | Show one job by ID (the PID shown by `-ps`) |
+| `-file` | "" | Upload a local file to the configured robots and exit; cannot be combined with `-d`/`-ps`/`-status` or command arguments |
 
 ## 4. Executor
 
@@ -195,6 +197,10 @@ print all errors after sorting them as strings
 | `-d` background job failed to spawn | `1` | error printed to stderr |
 | `-ps` / `-status` success | `0` | table / detail printed |
 | `-ps` / `-status` state read error, or unknown job id | `1` | error printed to stderr |
+| `-file` delivered (at least one supporting channel succeeded, no supporting channel failed) | `0` | `sendFileCommand` |
+| `-file` failed (a supporting channel failed, or no configured channel supports files) | `1` | error printed to stderr |
+| `-file` missing file / directory / unset `MESSAGE_ROBOT` | `1` | error printed to stderr |
+| `-file` with `-d`/`-ps`/`-status` or command args | `2` | usage error printed to stderr |
 
 ## 9. Edge cases
 
@@ -211,6 +217,11 @@ print all errors after sorting them as strings
 | `-d` worker logs | Output is appended to a per-job log file and never rotated; remove old files under `<state>/logs/` manually |
 | Job record whose process died | `-ps` / `-status` mark it `stale`; auto-restart and retry are out of scope |
 | `-d` combined with `-ps` / `-status` | `-ps` / `-status` take precedence and print existing jobs; `-d` is ignored |
+| `-file` with `-d` / `-ps` / `-status` / command args | Rejected with an explicit error and exit `2` (file mode is exclusive and cannot run a command) |
+| `-file` on a missing path or a directory | Error on stderr and exit `1`; no network request |
+| `-file` with unsupported channels | Feishu/DingTalk/Slack print `message: file delivery skipped <Channel>(<redacted>): ... not supported`, do not make requests, and do not count as delivered; a mixed configuration still succeeds if at least one supporting channel succeeds |
+| `-file` for a WeCom file over 20 MiB | Rejected before upload with the 20 MiB limit error; considered a failure of that supporting channel |
+| `-file -dry-run` | Prints the file name/size per supporting channel and the unsupported reason per other channel; no file content is read, no network request |
 
 ## 10. Test strategy
 
@@ -222,6 +233,7 @@ print all errors after sorting them as strings
 - importability: a temporary module `replace`s this repository, then after `go build` calls `Execute/Report/SendAll/notify.ParseRobots` (verifying that `internal/` is gone and the exported surface is sufficient);
 - job registry: `jobs_test.go` covers save/read/list round trip, invalid ids, missing records, empty state and stale detection (a dead PID from a short-lived `sh`);
 - daemon mode: `cmd/message/main_test.go` builds the binary, runs `-d -dry-run -- sh -c 'echo daemon-hello; sleep 0.3; exit 5'`, asserts the parent returns immediately, the job record ends in `failed` with exit code `5`, the log contains the output and the dry-run payload, and `-ps` / `-status` report the job.
+- file upload: `notify/file_test.go` covers the support matrix (WeCom/Discord yes; Feishu/DingTalk/Slack no), WeCom multipart `upload_media` + `msgtype=file` flow, upload `errcode` errors, the 20 MiB pre-upload rejection, Discord multipart `payload_json`/`files[0]` and error JSON, and missing/directory validation; `send_test.go` covers `SendFiles` index alignment and `PrintFileDryRun`; `cmd/message/main_test.go` covers `-file -dry-run`, unsupported-only failure, mixed WeCom+Slack delivery against `httptest`, missing file/directory, and rejected flag combinations.
 
 ## 11. Project layout and library extraction
 
@@ -236,7 +248,7 @@ message/
 ├── message.go             # package message: Version, usageText, Main (CLI orchestration, -d/-ps/-status)
 ├── exec.go                # Result, Execute/ExecuteWith, ExitStatus, Hostname
 ├── shell.go               # JoinCommand, ShellQuote
-├── send.go                # Report, SendAll, Notify, PrintDryRun
+├── send.go                # Report, SendAll, SendFiles, Notify, PrintDryRun, PrintFileDryRun
 ├── jobs.go                # Job registry: Job, StateDir, SaveJob/ReadJob/ListJobs, stale detection
 ├── proc_unix.go           # ProcessAlive via kill(pid, 0)
 ├── proc_windows.go        # ProcessAlive via OpenProcess + GetExitCodeProcess
@@ -250,7 +262,9 @@ message/
 │   ├── feishu.go
 │   ├── dingtalk.go         # DingTalk markdown + optional HMAC-SHA256 signing
 │   ├── slack.go            # Slack mrkdwn incoming webhook
-│   ├── discord.go          # Discord embed channel webhook
+│   ├── discord.go          # Discord embed channel webhook + multipart file upload
+│   ├── file.go             # File, Endpoint.SendFile/SupportsFile/FileSupportError
+│   ├── file_test.go        # file upload protocol/validation tests
 │   └── notify_test.go
 ├── go.mod                 # module github.com/taylor840326/message
 ├── docs/
@@ -273,6 +287,10 @@ Dependency direction: `cmd/message` → `message` → `notify`; none of them imp
 | `SendAll(endpoints, msg, timeout)` | concurrent push, returning an index-aligned `[]error` | embed into your own alerting chain |
 | `Notify(argv, endpoints, note, timeout)` | `Execute` + `Report` + `SendAll` in one step | the least-effort library usage |
 | `PrintDryRun(w, endpoints, msg)` | render what would be sent | preview |
+| `SendFiles(endpoints, file, timeout)` | concurrent file upload, returning an index-aligned `[]error` | send a file from a Go caller |
+| `PrintFileDryRun(w, endpoints, file)` | render what `-file -dry-run` would send | preview file sending |
+| `notify.File` | local file descriptor (`Path`, `Name`, `Size`) | passing a file to `Endpoint.SendFile` |
+| `Endpoint.SendFile(ctx, file)` / `SupportsFile()` / `FileSupportError()` | upload a file over the endpoint's webhook; report whether the channel can upload | channel-specific file delivery |
 | `Main(args, stdin, stdout, stderr)` | the complete CLI, returning an exit code | wrapping main yourself |
 | `notify.ParseRobots(env)` | `MESSAGE_ROBOT` → `[]Endpoint` | reusing configuration parsing |
 
@@ -319,3 +337,33 @@ Dependency direction: `cmd/message` → `message` → `notify`; none of them imp
 - **Re-exec instead of `fork`** keeps the implementation portable (no unsafe fork in a Go runtime) and guarantees the daemon inherits the same binary and option parsing;
 - **Log file, no pipe** means the worker never blocks on a dead terminal and survives the parent exiting, but logs grow without rotation;
 - **State directory override** (`MESSAGE_STATE_DIR`) keeps tests and multiple users isolated from the real home directory.
+
+## 13. File sending (`-file`, R15)
+
+### 13.1 Capability matrix
+
+| Channel | Webhook file upload | Why |
+| --- | --- | --- |
+| WeCom | Yes | `upload_media?type=file` (multipart field `media`) returns a `media_id`; a second POST sends `{"msgtype":"file","file":{"media_id":...}}`. Files are limited to 20 MiB. |
+| Discord | Yes | One multipart POST with `payload_json={}` and the file part `files[0]`; any 2xx succeeds, otherwise JSON `code`/`message` is surfaced. |
+| Feishu | No | Incoming webhooks cannot upload files (the bot API / drive requires a tenant token). |
+| DingTalk | No | Custom webhook robots cannot upload media without the robot's media credentials. |
+| Slack | No | Incoming webhooks cannot attach files; file upload requires a bot token and `files.upload`. |
+
+The matrix is deliberately encoded in `Endpoint.SupportsFile()` / `FileSupportError()`: adding a channel changes one switch and its sender file.
+
+### 13.2 CLI behaviour
+
+- `message -file <path>` is a file-only mode: it calls `sendFileCommand` after version handling and before `-ps`/`-status`; it never starts a command or registers a job.
+- Validation: `os.Stat` must find a regular file (`message: cannot read file: ...` / `message: <path> is a directory`, exit `1`); `MESSAGE_ROBOT` must parse and be non-empty (exit `1`); `-d`/`-ps`/`-status` or any positional argument → usage error, exit `2`.
+- `-dry-run`: `PrintFileDryRun` prints `===== <Channel> file =====` with `File: <name>` and `Size: <n> bytes` for supporting channels, and `===== <Channel> file (unsupported) =====` with the reason for the others; it does not open the file or make requests. If at least one configured channel supports files the exit code is `0`, otherwise `1`.
+- Delivery: `SendFiles` calls `Endpoint.SendFile` for every endpoint concurrently, with an independent `-timeout` context each, and returns an index-aligned `[]error`. The CLI prints `message: delivered file <name> to <Channel>` for successes (silent with `-quiet`), `message: file delivery skipped <Channel>(<redacted>): ...` for unsupported channels, and `message: file delivery failed <Channel>(<redacted>): ...` for failures, sorted within each group.
+- Exit code: `0` when at least one supporting channel succeeded and no supporting channel failed; `1` when a supporting channel failed or no configured channel supports files. Skipped unsupported channels alone do not make the command succeed.
+- Secrets stay out of output: all failure/skip lines go through `Endpoint.Redacted()`; the dry-run prints only the channel name, file name and size.
+
+### 13.3 Trade-offs
+
+- **Reuse existing `MESSAGE_ROBOT`** instead of adding upload credentials: keeps configuration and the security model unchanged; users whose channels cannot upload get an explicit skip line instead of a silent drop.
+- **Separate `SendFile` path** instead of overloading `Send(ctx, Message)`: message delivery and file upload are different protocols (multipart vs JSON) and different exit semantics (file mode has no wrapped command). Sharing `Endpoint`, `File` and the concurrent `SendFiles` pattern keeps both paths simple.
+- **WeCom pre-upload size check** avoids sending an upload the API would reject anyway and gives a clear `20 MiB` message; Discord relies on the server's response and surfaces its JSON error.
+- **No directory/archive handling**: the user passes the exact file; packaging is the caller's job.

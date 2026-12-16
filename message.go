@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,11 +46,14 @@ const usageText = `message - run a command and push the result to chat group rob
 Usage:
   message [options] -- <command> [args...]
   message [options] <command> [args...]
+  message -file <path>
   message -ps
   message -status <job-id>
 
 Options:
   -d              run the command in the background and return immediately
+  -file <path>    upload a local file to the configured robots and exit
+                  (WeCom and Discord only; other channels are skipped with an error)
   -dry-run        print what would be sent, without sending it
   -quiet          do not print delivery results
   -timeout 10s    timeout for each delivery
@@ -74,13 +78,16 @@ Examples:
   MESSAGE_ROBOT=wecom:abc,feishu:def message -- make -j8
   MESSAGE_BODY="nightly build" MESSAGE_ROBOT=... message -- ./deploy.sh prod
   MESSAGE_ROBOT=... message -d -- ./nightly.sh
+  MESSAGE_ROBOT=... message -file ./report.pdf
   message -ps
   message -status 12345
 
 The exit code is the wrapped command's; a failed notification only prints to
 stderr and never changes the exit code. With -d the parent exits 0 once the
 background job has been started; the command's exit code and notification
-appear in the job record and the job log.
+appear in the job record and the job log. With -file no command is run; the
+exit code is 0 when the file was delivered to at least one supporting channel
+and no supporting channel failed.
 `
 
 // Main implements the message command line: it parses args, runs the wrapped
@@ -102,6 +109,7 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		quiet       = fs.Bool("quiet", false, "do not print delivery results")
 		timeout     = fs.Duration("timeout", 10*time.Second, "timeout for each delivery")
 		daemon      = fs.Bool("d", false, "run the command in the background and return immediately")
+		file        = fs.String("file", "", "upload a local file to the configured robots and exit")
 		listJobs    = fs.Bool("ps", false, "list jobs started by message")
 		statusJob   = fs.String("status", "", "show one job by id")
 	)
@@ -114,6 +122,17 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if *showVersion {
 		fmt.Fprintf(stdout, "message %s\n", Version)
 		return 0
+	}
+	if *file != "" {
+		if *daemon || *listJobs || *statusJob != "" {
+			fmt.Fprintln(stderr, "message: -file cannot be combined with -d, -ps or -status")
+			return 2
+		}
+		if len(fs.Args()) > 0 {
+			fmt.Fprintln(stderr, "message: -file does not run a command; remove the command arguments")
+			return 2
+		}
+		return sendFileCommand(*file, *dryRun, *quiet, *timeout, stderr)
 	}
 	if *listJobs {
 		return listJobsCommand(stdout, stderr)
@@ -189,6 +208,71 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "message: delivery failed %s\n", f)
 	}
 	return res.ExitCode
+}
+
+func sendFileCommand(path string, dryRun, quiet bool, timeout time.Duration, stderr io.Writer) int {
+	info, err := os.Stat(path)
+	if err != nil {
+		fmt.Fprintf(stderr, "message: cannot read file: %v\n", err)
+		return 1
+	}
+	if info.IsDir() {
+		fmt.Fprintf(stderr, "message: %s is a directory\n", path)
+		return 1
+	}
+	file := notify.File{Path: path, Name: filepath.Base(path), Size: info.Size()}
+
+	endpoints, err := notify.ParseRobots(os.Getenv("MESSAGE_ROBOT"))
+	if err != nil {
+		fmt.Fprintf(stderr, "message: failed to parse MESSAGE_ROBOT: %v\n", err)
+		return 1
+	}
+	if len(endpoints) == 0 {
+		fmt.Fprintln(stderr, "message: MESSAGE_ROBOT is not set")
+		return 1
+	}
+	if dryRun {
+		PrintFileDryRun(stderr, endpoints, file)
+		for _, ep := range endpoints {
+			if ep.SupportsFile() {
+				return 0
+			}
+		}
+		return 1
+	}
+
+	errs := SendFiles(endpoints, file, timeout)
+	delivered := 0
+	supportedFailed := false
+	var skipped, failures []string
+	for i, ep := range endpoints {
+		if err := errs[i]; err != nil {
+			entry := fmt.Sprintf("%s(%s): %v", ep.Name(), ep.Redacted(), err)
+			if ep.SupportsFile() {
+				failures = append(failures, entry)
+				supportedFailed = true
+			} else {
+				skipped = append(skipped, entry)
+			}
+			continue
+		}
+		delivered++
+		if !quiet {
+			fmt.Fprintf(stderr, "message: delivered file %s to %s\n", file.Name, ep.Name())
+		}
+	}
+	sort.Strings(skipped)
+	for _, s := range skipped {
+		fmt.Fprintf(stderr, "message: file delivery skipped %s\n", s)
+	}
+	sort.Strings(failures)
+	for _, f := range failures {
+		fmt.Fprintf(stderr, "message: file delivery failed %s\n", f)
+	}
+	if supportedFailed || delivered == 0 {
+		return 1
+	}
+	return 0
 }
 
 // childArgsFor rebuilds the message options for the detached worker process,

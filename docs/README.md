@@ -35,3 +35,4 @@ Note: daily build
 - Zero third-party dependencies at runtime, a single binary; pushing a `v*` tag automatically publishes artifacts for 6 platforms
 - The layout is `cmd/message` + the root package `message` + the public `notify` package, and it can be imported as a Go library (see README "Using as a library")
 - Every command is tracked locally (`message -ps` / `-status <id>`), and `message -d -- cmd` runs a command detached with a per-job log
+- `message -file <path>` sends a local file directly to configured robots (WeCom and Discord support webhook file upload; other channels are skipped with an explicit error)

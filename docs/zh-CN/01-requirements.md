@@ -66,6 +66,19 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 - **保持零第三方依赖**：仍只用标准库；
 - **统一 `MESSAGE_ROBOT` 前缀配置**：`dingtalk:` / `slack:` / `discord:` 与 `wecom:` / `feishu:` 使用相同的 `channel:value` 语法（Slack/Discord 的 value 必须是完整 Webhook URL；钉钉支持 token / token:secret / 完整 URL / URL|secret；裸 URL 按 host 自动识别）。
 
+### 2.4 补充需求：通过命令行直接发送文件（本轮）
+
+| # | 补充需求 | 解读 | 验收点 |
+| --- | --- | --- | --- |
+| R15 | 增加一个参数，让 `message` 可以把文件直接发送到已配置的 `MESSAGE_ROBOT` | `-file <路径>` 是仅发文件模式：不执行命令，把文件上传到 `MESSAGE_ROBOT` 中的全部机器人。企业微信（上限 20 MiB，`upload_media` 后发 `msgtype=file`）与 Discord（multipart `files[0]`）支持 Webhook 直传文件；飞书、钉钉、Slack 的 Webhook 不支持上传文件，这些端点会跳过并向 stderr 打印明确错误，不新增凭证配置 | `message -file /path/report.pdf` 向支持渠道发送，并逐渠道打印 `delivered`/`skipped`/`failed`；`-dry-run` 展示各渠道文件名/大小且不上传；至少一个支持渠道成功且无支持渠道失败退出 `0`，支持渠道失败或没有任何支持渠道退出 `1`；`-file` 与 `-d`/`-ps`/`-status` 或命令参数同时使用退出 `2`；文件不存在/为目录退出 `1` |
+
+约束：
+
+- **纯出站通知**：仍然不做双向 Bot、回调或入站消息；
+- **保持零第三方依赖**：只使用标准库；
+- **复用 `MESSAGE_ROBOT`**：不新增机器人/凭证配置或目标筛选；不支持的渠道跳过并打印明确错误；
+- **文件大小限制**：企业微信文件上限 20 MiB；Discord 遵循其 Webhook 上传限制；本轮不发送目录、压缩包或多文件。
+
 ## 3. 隐含需求（用户没写，但一个「包装器」必须有）
 
 这些是 `time` 类工具的行为约定，不做就等于把用户的脚本弄坏：
@@ -89,6 +102,7 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 - **不做多级通知策略**（只在结束时发一条，不区分成功/失败发不同群）；
 - **不做飞书签名校验**（要求机器人关闭「签名校验」，见 README）；钉钉加签已支持，但 Slack/Discord 的交互式 Bot、回调与入站消息不在范围内；
 - **不接管 shell 语义**：不解析管道、重定向、通配符——那是 shell 的事，`message` 只接收已经展开的 argv。
+- **不做基于 Bot token / 云盘的文件发送**：文件上传只使用现有 Webhook 的能力；飞书/钉钉/Slack 需要 bot token、媒体凭证或云盘 API 的文件发送不在范围内，目录、压缩包与多文件也不在范围内。
 
 ## 5. 验收标准
 
@@ -112,3 +126,5 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 - [x] 进程已消失的 running 任务被显示为 `stale` 而不是 `running`
 - [x] `message -d -- sh -c 'echo hi; sleep 1; exit 5'` 立即返回并打印任务 id 与日志路径，任务记录最终为 `failed`、退出码 `5`
 - [x] 后台任务日志包含命令输出与英文 dry-run 渲染；`-d` 继承 `-dry-run`、`-quiet`、`-timeout` 与 `MESSAGE_BODY`
+- [ ] `message -file <path>` 可向企业微信、Discord 上传文件，飞书/钉钉/Slack 跳过并打印明确错误，退出码遵循 R15
+- [ ] `-file -dry-run` 为支持渠道打印文件名/大小、为其他渠道打印不支持原因，不产生网络请求、不泄露凭证

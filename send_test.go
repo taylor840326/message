@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -119,5 +121,68 @@ func TestPrintDryRunCoversNewChannels(t *testing.T) {
 	}
 	if strings.Contains(got, "secret") {
 		t.Errorf("dry-run leaked a credential:\n%s", got)
+	}
+}
+
+func TestSendFilesIndexAligned(t *testing.T) {
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer okSrv.Close()
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"code":40005,"message":"too large"}`)
+	}))
+	defer badSrv.Close()
+
+	path := filepath.Join(t.TempDir(), "report.txt")
+	if err := os.WriteFile(path, []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	endpoints := []notify.Endpoint{
+		{Kind: notify.KindDiscord, Key: okSrv.URL},
+		{Kind: notify.KindDiscord, Key: badSrv.URL},
+		{Kind: notify.KindSlack, Key: "https://hooks.slack.com/services/T/B/S"},
+	}
+	errs := SendFiles(endpoints, notify.File{Path: path}, 2*time.Second)
+	if len(errs) != len(endpoints) {
+		t.Fatalf("len(errs) = %d, want %d", len(errs), len(endpoints))
+	}
+	if errs[0] != nil {
+		t.Fatalf("healthy endpoint reported an error: %v", errs[0])
+	}
+	if errs[1] == nil || !strings.Contains(errs[1].Error(), "40005") {
+		t.Fatalf("failing endpoint error = %v, want code 40005", errs[1])
+	}
+	if errs[2] == nil || !strings.Contains(errs[2].Error(), "not supported") {
+		t.Fatalf("unsupported endpoint error = %v, want not-supported error", errs[2])
+	}
+}
+
+func TestPrintFileDryRun(t *testing.T) {
+	endpoints := []notify.Endpoint{
+		{Kind: notify.KindWeCom, Key: "demo"},
+		{Kind: notify.KindDiscord, Key: "https://discord.com/api/webhooks/1/T"},
+		{Kind: notify.KindSlack, Key: "https://hooks.slack.com/services/T/B/S"},
+	}
+	var out bytes.Buffer
+	PrintFileDryRun(&out, endpoints, notify.File{Name: "report.pdf", Size: 1234})
+
+	got := out.String()
+	for _, want := range []string{
+		"dry-run",
+		"===== WeCom file =====",
+		"===== Discord file =====",
+		"File: report.pdf",
+		"Size: 1234 bytes",
+		"===== Slack file (unsupported) =====",
+		"not supported",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("dry-run output is missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "services/T/B/S") || strings.Contains(got, "webhooks/1/T") || strings.Contains(got, "demo") {
+		t.Errorf("dry-run output leaked a credential:\n%s", got)
 	}
 }

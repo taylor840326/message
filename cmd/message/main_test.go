@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -294,5 +297,108 @@ func TestDaemonRunsInBackground(t *testing.T) {
 	}
 	if !strings.Contains(string(statusOut), "Status:    failed") || !strings.Contains(string(statusOut), "Exit code: 5") {
 		t.Fatalf("-status output unexpected:\n%s", statusOut)
+	}
+}
+
+func writeTestFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "report.txt")
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestFileDryRun(t *testing.T) {
+	path := writeTestFile(t, "hello")
+	t.Setenv("MESSAGE_ROBOT", "wecom:demo,discord:https://discord.com/api/webhooks/1/T,slack:https://hooks.slack.com/services/T/B/S")
+
+	code, _, stderr := runCLI(t, []string{"-dry-run", "-file", path})
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\n%s", code, stderr)
+	}
+	for _, want := range []string{
+		"===== WeCom file =====",
+		"===== Discord file =====",
+		"File: report.txt",
+		"Size: 5 bytes",
+		"===== Slack file (unsupported) =====",
+		"not supported",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("dry-run output missing %q:\n%s", want, stderr)
+		}
+	}
+	if strings.Contains(stderr, "services/T/B/S") || strings.Contains(stderr, "webhooks/1/T") {
+		t.Errorf("dry-run output leaked a credential:\n%s", stderr)
+	}
+}
+
+func TestFileOnlyUnsupportedChannelFails(t *testing.T) {
+	path := writeTestFile(t, "hello")
+	t.Setenv("MESSAGE_ROBOT", "slack:https://hooks.slack.com/services/T/B/S")
+
+	code, _, stderr := runCLI(t, []string{"-file", path})
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1\n%s", code, stderr)
+	}
+	if !strings.Contains(stderr, "file delivery skipped") || !strings.Contains(stderr, "not supported") {
+		t.Fatalf("stderr missing skip diagnostic:\n%s", stderr)
+	}
+	if strings.Contains(stderr, "services/T/B/S") {
+		t.Errorf("stderr leaked a credential:\n%s", stderr)
+	}
+}
+
+func TestFileMixedChannels(t *testing.T) {
+	path := writeTestFile(t, "hello file")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cgi-bin/webhook/upload_media":
+			_, _ = io.WriteString(w, `{"errcode":0,"errmsg":"ok","type":"file","media_id":"media-1"}`)
+		case "/cgi-bin/webhook/send":
+			_, _ = io.WriteString(w, `{"errcode":0,"errmsg":"ok"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("MESSAGE_ROBOT", "wecom:"+srv.URL+"/cgi-bin/webhook/send?key=abc,slack:https://hooks.slack.com/services/T/B/S")
+
+	code, _, stderr := runCLI(t, []string{"-file", path})
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\n%s", code, stderr)
+	}
+	if !strings.Contains(stderr, "delivered file report.txt to WeCom") {
+		t.Errorf("stderr missing delivery line:\n%s", stderr)
+	}
+	if !strings.Contains(stderr, "file delivery skipped Slack") {
+		t.Errorf("stderr missing skip line:\n%s", stderr)
+	}
+}
+
+func TestFileMissingAndDirectory(t *testing.T) {
+	t.Setenv("MESSAGE_ROBOT", "wecom:demo")
+	if code, _, stderr := runCLI(t, []string{"-file", filepath.Join(t.TempDir(), "missing")}); code != 1 || !strings.Contains(stderr, "cannot read file") {
+		t.Fatalf("missing file: code=%d stderr=%s", code, stderr)
+	}
+	if code, _, stderr := runCLI(t, []string{"-file", t.TempDir()}); code != 1 || !strings.Contains(stderr, "directory") {
+		t.Fatalf("directory: code=%d stderr=%s", code, stderr)
+	}
+}
+
+func TestFileRejectsIncompatibleFlags(t *testing.T) {
+	path := writeTestFile(t, "hello")
+	t.Setenv("MESSAGE_ROBOT", "wecom:demo")
+	cases := [][]string{
+		{"-file", path, "-d"},
+		{"-file", path, "--", "echo", "hi"},
+		{"-file", path, "-ps"},
+	}
+	for _, args := range cases {
+		code, _, stderr := runCLI(t, args)
+		if code != 2 {
+			t.Errorf("args %v: exit code = %d, want 2 (stderr: %s)", args, code, stderr)
+		}
 	}
 }

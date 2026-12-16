@@ -21,6 +21,7 @@ $ MESSAGE_ROBOT=dingtalk:<token>:<secret>,slack:<webhook-url>,discord:<webhook-u
 - 可作为 Go 库引用（`message.Execute` / `Report` / `SendAll` / `notify.ParseRobots`），也可只取其中一段
 - 本地任务登记表跟踪它启动的每个命令：`message -ps` 列出运行中/已结束任务，`message -status <id>` 查看详情
 - 后台模式：`message -d -- cmd` 脱离终端运行命令，输出写入每任务日志，通知效果与前台一致
+- 直接发送文件：`message -file <path>` 把本地文件上传到已配置的机器人（企业微信、Discord 直发；其余渠道跳过并打印明确错误）后退出
 
 ## 文档
 
@@ -56,6 +57,7 @@ $ go install github.com/taylor840326/message/cmd/message@latest
 message [选项] -- <命令> [参数...]
 message [选项] <命令> [参数...]
 message -d [选项] -- <命令> [参数...]
+message [选项] -file <路径>
 message -ps
 message -status <任务id>
 ```
@@ -77,6 +79,7 @@ $ message -- ls --version   # --version 属于 ls
 | `-d` | 在脱离终端的后台 worker 中运行命令并立即返回 |
 | `-ps` | 列出 `message` 启动的任务（前台与后台） |
 | `-status <id>` | 查看单个任务（id 为 `-ps` 显示的 PID） |
+| `-file <路径>` | 把本地文件上传到已配置的机器人后退出。不执行命令；企业微信与 Discord 直发，其余渠道跳过并打印明确错误 |
 
 ### 环境变量
 
@@ -136,6 +139,8 @@ Note: nightly build
 | `-d` 后台任务启动成功 | `0`（父进程在 worker 启动后立即返回） |
 | `-d` 后台任务启动失败 | `1` |
 | `-ps` / `-status` 失败或任务不存在 | `1` |
+| `-file` 至少一个支持渠道发送成功且无支持渠道失败 | `0` |
+| `-file` 发送失败（支持渠道失败，或没有任何已配置渠道支持文件） | `1` |
 
 ### 先预览，再发送
 
@@ -168,6 +173,29 @@ $ message -status 83142
 ```
 
 进程已消失的 running 记录会显示为 `stale`。任务跟踪只覆盖 `message` 启动的任务（不是通用进程扫描器），后台日志不做轮转，需要时手动清理 `<state>/logs/` 下的旧文件。
+
+### 发送文件
+
+用 `-file <路径>` 把本地文件发送到 `MESSAGE_ROBOT` 中配置的所有机器人；这是仅发文件模式，不执行命令：
+
+```console
+$ MESSAGE_ROBOT=wecom:<key>,discord:<webhook-url> message -file ./report.pdf
+message: delivered file report.pdf to WeCom
+message: delivered file report.pdf to Discord
+```
+
+| 渠道 | Webhook 能否直发文件 | `-file` 下的行为 |
+| --- | --- | --- |
+| 企业微信 | 能（`upload_media` 后发 `msgtype=file`） | 上传文件（上限 20 MiB）后发送 media_id |
+| Discord | 能（multipart `files[0]` + `payload_json`） | 上传文件到频道 Webhook |
+| 飞书 | 不能（需要 bot token / 云盘 API，Incoming Webhook 不支持） | 跳过，打印明确的 `file delivery skipped ... not supported` 错误 |
+| 钉钉 | 不能（需要机器人媒体上传凭证，仅 Webhook 拿不到） | 跳过并打印明确错误 |
+| Slack | 不能（Incoming Webhook 不能带附件，需要 bot 的 `files.upload`） | 跳过并打印明确错误 |
+
+- 文件必须是普通文件（路径不存在或为目录时退出 `1`）。
+- `-file` 不能与 `-d`、`-ps`、`-status` 或命令参数同时使用（退出 `2`）。
+- `-dry-run` 对每个渠道打印 `===== <渠道> file =====`、文件名与大小（不支持渠道打印 `(unsupported)` 与原因），不执行任何上传；只要存在支持渠道即退出 `0`。
+- `-quiet` 关闭各渠道成功提示；`-timeout` 作用于每个渠道；失败与跳过信息始终打印到 stderr。
 
 ## 作为库使用
 
@@ -205,10 +233,12 @@ func main() {
 | `message.Execute(argv)` / `ExecuteWith(...)` | 只执行并计时，返回 `Result`（退出码、信号、起止时间） |
 | `message.Report(res, note)` | 把 `Result` 转成 `notify.Message` |
 | `message.SendAll(endpoints, msg, timeout)` | 并发推送到任意数量渠道，错误按下标对齐 |
+| `message.SendFiles(endpoints, file, timeout)` | 并发上传 `notify.File`，每个端点对应一个错误（下标对齐） |
+| `message.PrintFileDryRun(w, endpoints, file)` | 渲染 `-file -dry-run` 将要发送的内容 |
 | `message.JoinCommand(argv)` | 还原可直接粘贴重跑的命令行 |
 | `message.Main(args, stdin, stdout, stderr)` | 完整 CLI 行为，返回退出码 |
 
-`notify` 包提供 `ParseRobots`、`Message.Text/Markdown/CardBody`、`Endpoint.Send`，实现见 [docs/zh-CN/02-design.md](docs/zh-CN/02-design.md) §11。
+`notify` 包提供 `ParseRobots`、`Message.Text/Markdown/CardBody`、`Endpoint.Send` 以及 `Endpoint.SendFile`（配合 `SupportsFile` / `FileSupportError`），实现见 [docs/zh-CN/02-design.md](docs/zh-CN/02-design.md) §11。
 
 ## 企业微信 / 飞书机器人怎么建
 

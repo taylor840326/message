@@ -21,6 +21,7 @@ The command's output passes straight through to the terminal (stdout/stderr are 
 - The layer is importable as a Go library (`message.Execute` / `Report` / `SendAll` / `notify.ParseRobots`), or piece by piece
 - Tracks every command it starts in a local job registry: `message -ps` lists running/finished jobs, `message -status <id>` shows details
 - Background mode: `message -d -- cmd` detaches the command, writes its output to a per-job log, and still sends the same notification
+- Send a file directly: `message -file <path>` uploads a local file to every configured robot (WeCom and Discord natively; other channels are skipped with an explicit error) and exits
 
 ## Documentation
 
@@ -54,6 +55,7 @@ $ go install github.com/taylor840326/message/cmd/message@latest
 message [options] -- <command> [args...]
 message [options] <command> [args...]
 message -d [options] -- <command> [args...]
+message [options] -file <path>
 message -ps
 message -status <job-id>
 ```
@@ -75,6 +77,7 @@ Options:
 | `-d` | Run the command in a detached background worker and return immediately |
 | `-ps` | List jobs started by `message` (foreground and background) |
 | `-status <id>` | Show one job by id (the PID shown by `-ps`) |
+| `-file <path>` | Upload a local file to the configured robots and exit. Does not run a command; WeCom and Discord upload directly, other channels are skipped with an explicit error |
 
 ### Environment variables
 
@@ -134,6 +137,8 @@ When the command fails the title becomes `❌ Command failed (exit code N)` and 
 | `-d` background job started | `0` (parent returns as soon as the worker is spawned) |
 | `-d` background job failed to spawn | `1` |
 | `-ps` / `-status` failed or unknown job | `1` |
+| `-file` delivered to at least one supporting channel with no supporting-channel failure | `0` |
+| `-file` failed (a supporting channel failed, or no configured channel supports files) | `1` |
 
 ### Preview before sending
 
@@ -166,6 +171,29 @@ $ message -status 83142
 ```
 
 A running record whose process has disappeared is shown as `stale`. Tracking covers only jobs started by `message` (not arbitrary OS processes), and daemon logs are not rotated — remove old files under `<state>/logs/` manually.
+
+### Sending a file
+
+Use `-file <path>` to send a local file to every robot configured in `MESSAGE_ROBOT`; it is a file-only mode and does not run a command:
+
+```console
+$ MESSAGE_ROBOT=wecom:<key>,discord:<webhook-url> message -file ./report.pdf
+message: delivered file report.pdf to WeCom
+message: delivered file report.pdf to Discord
+```
+
+| Channel | Direct webhook file upload | Behaviour with `-file` |
+| --- | --- | --- |
+| WeCom | Yes (`upload_media` then `msgtype=file`) | Uploads the file (up to 20 MiB), then posts the media_id |
+| Discord | Yes (multipart `files[0]` + `payload_json`) | Uploads the file to the channel webhook |
+| Feishu | No (requires a bot token / drive APIs, not an incoming webhook) | Skipped; prints an explicit `file delivery skipped ... not supported` error |
+| DingTalk | No (requires the robot's media upload credential, not available from the webhook alone) | Skipped with an explicit error |
+| Slack | No (webhook incoming messages cannot attach files; bots need `files.upload`) | Skipped with an explicit error |
+
+- The file must be a regular file (missing path / directory exits `1`).
+- `-file` cannot be combined with `-d`, `-ps`, `-status` or command arguments (exit `2`).
+- `-dry-run` prints, for each channel, `===== <Channel> file =====` with the file name and size (or `(unsupported)` plus the reason), forcing WeCom/Discord to be supported in the preview; nothing is uploaded.
+- `-quiet` suppresses the per-channel delivered lines; `-timeout` applies per channel; failures and skipped channels are always printed to stderr.
 
 ## Using it as a library
 
@@ -203,10 +231,12 @@ Each layer is also usable on its own:
 | `message.Execute(argv)` / `ExecuteWith(...)` | Run and measure only; returns a `Result` (exit code, signal, start/end) |
 | `message.Report(res, note)` | Convert a `Result` into a `notify.Message` |
 | `message.SendAll(endpoints, msg, timeout)` | Deliver concurrently to any number of channels; errors are index-aligned |
+| `message.SendFiles(endpoints, file, timeout)` | Upload a `notify.File` concurrently; one error per endpoint, index-aligned |
+| `message.PrintFileDryRun(w, endpoints, file)` | Render what `-file -dry-run` would send |
 | `message.JoinCommand(argv)` | Rebuild a copy-pasteable command line |
 | `message.Main(args, stdin, stdout, stderr)` | The full CLI behaviour, returning the exit code |
 
-The `notify` package exposes `ParseRobots`, `Message.Text/Markdown/CardBody` and `Endpoint.Send`; see [docs/02-design.md](docs/02-design.md) §11.
+The `notify` package exposes `ParseRobots`, `Message.Text/Markdown/CardBody`, `Endpoint.Send` and `Endpoint.SendFile` (plus `SupportsFile` / `FileSupportError`); see [docs/02-design.md](docs/02-design.md) §11.
 
 ## Creating the robots
 

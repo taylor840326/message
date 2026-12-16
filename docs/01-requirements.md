@@ -66,6 +66,19 @@ Constraints:
 - **Zero third-party dependencies**: still standard library only;
 - **Unified `MESSAGE_ROBOT` prefix configuration**: `dingtalk:` / `slack:` / `discord:` follow the same `channel:value` grammar as `wecom:` / `feishu:` (Slack and Discord values must be full webhook URLs; DingTalk accepts token / token:secret / full URL / URL|secret; bare webhook URLs are auto-detected by host).
 
+### 2.4 Additional requirements: sending files from the CLI (this round)
+
+| # | Additional requirement | Interpretation | Acceptance point |
+| --- | --- | --- | --- |
+| R15 | Add a parameter so `message` can send a file directly to the configured `MESSAGE_ROBOT` | `-file <path>` is a file-only mode: it does not run a command and uploads the file to every robot in `MESSAGE_ROBOT`. WeCom (20 MiB limit, `upload_media` + `msgtype=file`) and Discord (multipart `files[0]`) support direct webhook upload; Feishu, DingTalk and Slack webhooks cannot upload files, so those endpoints are skipped with an explicit stderr error instead of adding new credential configuration | `message -file /path/report.pdf` sends to supporting channels and prints `delivered`/`skipped`/`failed` per channel; `-dry-run` shows the file name/size per channel without uploading; exit `0` when at least one supporting channel succeeded and none failed, exit `1` when a supporting channel failed or none supports files; `-file` with `-d`/`-ps`/`-status` or command args exits `2`; missing file / directory exits `1` |
+
+Constraints:
+
+- **Pure outbound notifications**: still no bidirectional bots, callbacks or inbound messages;
+- **Zero third-party dependencies**: standard library only;
+- **Reuse `MESSAGE_ROBOT`**: no new robot/credential configuration or target filter; unsupported channels are skipped with an explicit error;
+- **File limits**: WeCom files up to 20 MiB; Discord follows the webhook upload limit; no directory, archive or multi-file upload in this round.
+
 ## 3. Implicit requirements (not written by the user, but a wrapper must have them)
 
 These are the behavioural contracts of `time`-style tools; skipping them means breaking the user's script:
@@ -89,6 +102,7 @@ Explicitly out of scope, so that the thin shim does not grow into a platform:
 - **No multi-level notification strategy** (one message at the end only; no different groups for success vs failure);
 - **No Feishu signature verification** (robots must have "signature verification" disabled, see README); DingTalk signing is supported, but Slack/Discord interactive bots, callbacks and inbound messages are out of scope;
 - **Does not take over shell semantics**: pipes, redirections and globs are not parsed — that is the shell's job, and `message` only receives the already-expanded argv.
+- **No bot-token / cloud-drive file delivery**: file upload only uses what the existing webhooks support; Feishu/DingTalk/Slack files requiring bot tokens, media credentials or drive APIs are out of scope, as are directories, archives and multiple files.
 
 ## 5. Acceptance criteria
 
@@ -108,3 +122,5 @@ Every item below can be re-checked in the corresponding place in this repository
 - [x] The darwin-arm64 binary downloaded from the Release prints `message v0.1.0` for `--version`
 - [x] The layout is `cmd/message/main.go` + root package `message`, and no `internal/` exists in the repository
 - [x] An external module imports this repository via `replace` and can compile and call `Execute` / `Report` / `SendAll` / `notify.ParseRobots`
+- [ ] `message -file <path>` uploads to WeCom and Discord, skips Feishu/DingTalk/Slack with an explicit error, and returns `0`/`1` per the R15 exit rules
+- [ ] `-file -dry-run` prints the file name/size for supporting channels and the unsupported reason for others, without network requests or secrets

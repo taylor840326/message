@@ -42,7 +42,7 @@ message/
 ├── message.go                   # package message: Version, usageText, Main (CLI orchestration)
 ├── exec.go                      # Result, Execute/ExecuteWith, ExitStatus, Hostname
 ├── shell.go                     # JoinCommand, ShellQuote
-├── send.go                      # Report, SendAll, Notify, PrintDryRun
+├── send.go                      # Report, SendAll, SendFiles, Notify, PrintDryRun, PrintFileDryRun
 ├── jobs.go                      # Job registry (StateDir, SaveJob/ReadJob/ListJobs, stale detection)
 ├── proc_unix.go                 # ProcessAlive via kill(pid, 0)
 ├── proc_windows.go              # ProcessAlive via OpenProcess + GetExitCodeProcess
@@ -59,7 +59,9 @@ message/
 │   ├── feishu.go                # Feishu protocol (card + text fallback)
 │   ├── dingtalk.go              # DingTalk markdown + optional HMAC-SHA256 signing
 │   ├── slack.go                 # Slack mrkdwn incoming webhook
-│   ├── discord.go               # Discord embed channel webhook
+│   ├── discord.go               # Discord embed channel webhook + multipart file upload
+│   ├── file.go                 # File, Endpoint.SendFile/SupportsFile/FileSupportError
+│   ├── file_test.go            # file upload protocol/validation tests
 │   └── notify_test.go           # httptest protocol tests for all five channels
 ├── go.mod                       # module github.com/taylor840326/message, go 1.22, zero dependencies
 ├── docs/                        # English documentation (this document set)
@@ -99,6 +101,16 @@ type Endpoint struct {              // one configured robot
 	Key  string                     // robot key/token, or a full webhook URL
 }
 
+type File struct {                  // one local file to upload
+	Path string
+	Name string
+	Size int64
+}
+
+func (e Endpoint) SupportsFile() bool
+func (e Endpoint) FileSupportError() error
+func (e Endpoint) SendFile(ctx context.Context, f File) error
+
 type Message struct {               // complete result of one command execution
 	Command  string
 	Host     string
@@ -114,6 +126,7 @@ type Message struct {               // complete result of one command execution
 - Boundary between `Result` and `notify.Message`: `Result` is the "execution fact", `Message` is the "rendering input"; `Report(res, note)` performs one explicit conversion so the two packages never import each other.
 - `Endpoint.Key` holds a bare key/token, a `token:secret` pair (DingTalk), or a full webhook URL, normalized by `webhookURL()`; DingTalk signing is applied in its own sender, and Slack/Discord require a full URL at parse time.
 - `Message` is an immutable DTO: `Send` only reads it, and every rendering method (Text/Markdown/CardBody plus SlackMarkdown/discordEmbed) derives from the same `fields()`, guaranteeing that all channels and dry-run see the same facts.
+- `File` is the file-upload counterpart: `Path` is required, `Name` defaults to `filepath.Base(Path)`, and `Size` is filled from `os.Stat` while validating that the path is a regular file. `SupportsFile()` is true only for WeCom and Discord; `FileSupportError()` returns the explicit reason for every other channel, and `SendFile` refuses unsupported endpoints without making a request.
 
 Job registry (root package):
 
@@ -192,6 +205,22 @@ message (foreground): write Job{running} → ExecuteWith → update Job{complete
 
 A job registry write failure is only printed to stderr; it neither blocks the command nor changes its exit code.
 
+### 4.5 File sending (`-file`)
+
+```
+message -file path            notify.SendFiles                    webhook
+  ├ ValidateFile (regular file)                                        │
+  ├ ParseRobots (MESSAGE_ROBOT)                                        │
+  ├ dry-run → PrintFileDryRun and exit 0/1 (no requests)               │
+  └ SendFiles (concurrent, per-channel timeout context) ──────────────►│
+        ├ SupportsFile? no → FileSupportError → skipped line           │
+        ├ WeCom: upload_media (multipart `media`) → media_id → msgtype=file │
+        └ Discord: multipart payload_json + files[0] → 2xx ok          │
+  ◄─ index-aligned []error → delivered/skipped/failed lines → exit 0/1 │
+```
+
+`-file` is an exclusive mode handled before `-ps`/`-status`: it never starts a command or writes a job record. Exit code is `0` only when at least one supporting channel was delivered and no supporting channel failed; an unsupported-only configuration exits `1` with a skip line for each configured channel.
+
 ## 5. Error model
 
 | Layer | Error source | Handling | User visibility |
@@ -204,6 +233,8 @@ A job registry write failure is only printed to stderr; it neither blocks the co
 | Rendering layer | JSON encoding failure | virtually impossible (plain structs); failure is counted as an error for that channel | stderr |
 | Job registry layer | state directory unwritable / record write fails | print to stderr, command still runs; `-ps`/`-status` return `1` | stderr |
 | Daemon layer | `-d` fails to spawn the worker | print `message: cannot start in background: ...`, exit `1` | stderr |
+| File layer | missing path / directory / unset `MESSAGE_ROBOT` / `-file` flag conflict | print an explicit error and exit `1` (or `2` for flag conflicts); unsupported channels are skipped with a reason | stderr |
+| File upload layer | upload HTTP/errcode error, file over 20 MiB (WeCom), unsupported channel | per-channel error/skip is printed; exit `1` if a supporting channel failed or none supports files | stderr |
 
 Principle: **errors only degrade, never escalate**—an error at any layer never changes the semantics of the "wrapped command".
 
@@ -218,6 +249,7 @@ Language policy (English-first): code comments and all user-visible strings—th
 | Supply chain | dependency poisoning | zero third-party dependencies at runtime; CI uses only official actions (`actions/*`) and `softprops/action-gh-release` |
 | Sending to the wrong robot | a bare token is mistaken for another channel | the parser rejects tokens without a channel prefix (design D9) |
 | Job records and daemon logs | command lines, output, and notification content on disk | state directory `0700`, files `0600`; the token exists only in `MESSAGE_ROBOT` and is never written to job records or logs (the dry-run rendering itself contains no token) |
+| File upload content | accidentally leaking file contents or webhook URLs into logs/output | `-dry-run` prints only the file name and size, never the content; upload error/skip lines use `Endpoint.Redacted()`; files are read only from the explicit `-file` path |
 
 ## 7. Build and release architecture
 
@@ -248,7 +280,7 @@ Version injection chain: `git tag` → `GITHUB_REF_NAME` → `-X github.com/tayl
 
 ## 8. Extension points
 
-Five channels (WeCom, Feishu, DingTalk, Slack, Discord) already exist; adding another (for example Telegram) touches a fixed set of five places:
+Five channels (WeCom, Feishu, DingTalk, Slack, Discord) already exist; adding another (for example Telegram) touches a fixed set of five places (plus `SupportsFile`/`SendFile` in `notify/file.go` if the channel can upload files over its webhook):
 
 1. `notify.go`: add a constant to `Kind`;
 2. `notify.go`: branches in `normalizeKind` / `kindFromURL` / `webhookURL` / `kindName` / `Send` (and redaction if the key carries a URL secret);
@@ -347,3 +379,14 @@ The same English-first policy applies here: new code comments and user-visible s
 | Asset checksums | `gh release download v0.4.0 --repo taylor840326/message` then `shasum -a 256 -c checksums.txt` | all 6 files `OK` |
 | Version injection | `./message-v0.4.0-darwin-arm64 -version` | `message v0.4.0` |
 | New-channel rendering | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=dingtalk:demo:sec,slack:https://hooks.slack.com/services/T/B/S,discord:https://discord.com/api/webhooks/1/T ./message-v0.4.0-darwin-arm64 -dry-run -- sh -c 'echo ok'` | DingTalk/Slack/Discord plain text plus DingTalk and Slack markdown rendered; no secret printed |
+
+### 9.9 File sending (`-file`, local verification, not released yet)
+
+| Check | Command / run | Result |
+| --- | --- | --- |
+| Format / vet / unit tests / race | `go build ./... && go test ./... && go vet ./... && go test -race ./... && gofmt -l .` | all 3 packages pass (including `notify/file_test.go` and file-mode CLI tests) |
+| Cross-compile | `GOOS=linux GOARCH=amd64 go build ./...` / `GOOS=windows GOARCH=amd64 go build ./...` | pass |
+| Dry-run (mixed channels) | `MESSAGE_ROBOT='wecom:demo,feishu:tok,dingtalk:tok:sec,slack:https://hooks.slack.com/services/T/B/S,discord:https://discord.com/api/webhooks/1/T' message -dry-run -file report.txt` | WeCom/Discord print `File: report.txt` + `Size: 6 bytes`; Feishu/DingTalk/Slack print `(unsupported)` with reason; exit `0`; no secret printed |
+| Dry-run (unsupported only) | `MESSAGE_ROBOT='feishu:tok,dingtalk:tok:sec,slack:https://hooks.slack.com/services/T/B/S' message -dry-run -file report.txt` | all three skipped with reasons, exit `1` |
+| Flag conflicts | `-file report.txt -d -- true` / `-file report.txt -ps` | `message: -file cannot be combined with -d, -ps or -status`, exit `2` |
+| Missing file / directory | `-file /tmp/no-such-file` / `-file /tmp` | explicit error on stderr, exit `1` |

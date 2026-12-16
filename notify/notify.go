@@ -390,11 +390,15 @@ func redactURL(raw string) string {
 var httpClient = &http.Client{Timeout: 20 * time.Second}
 
 func postJSON(ctx context.Context, rawURL string, payload []byte) (int, []byte, error) {
+	return doPost(ctx, rawURL, "application/json; charset=utf-8", payload)
+}
+
+func doPost(ctx context.Context, rawURL, contentType string, payload []byte) (int, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(payload))
 	if err != nil {
 		return 0, nil, err
 	}
-	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	req.Header.Set("Content-Type", contentType)
 
 	resp, err := httpClient.Do(req)
 	if err != nil {

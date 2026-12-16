@@ -45,6 +45,26 @@ func SendAll(endpoints []notify.Endpoint, msg notify.Message, timeout time.Durat
 	return errs
 }
 
+// SendFiles uploads file to every endpoint concurrently, each with its own
+// timeout, and returns one error per endpoint. The returned slice is
+// index-aligned with endpoints: nil means the file was delivered.
+func SendFiles(endpoints []notify.Endpoint, file notify.File, timeout time.Duration) []error {
+	errs := make([]error, len(endpoints))
+
+	var wg sync.WaitGroup
+	for i, ep := range endpoints {
+		wg.Add(1)
+		go func(i int, ep notify.Endpoint) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			errs[i] = ep.SendFile(ctx, file)
+		}(i, ep)
+	}
+	wg.Wait()
+	return errs
+}
+
 // Notify runs argv with stdio inherited from the current process and pushes
 // the resulting report to endpoints. It returns the execution result plus the
 // per-endpoint delivery errors (see SendAll).
@@ -68,5 +88,21 @@ func PrintDryRun(w io.Writer, endpoints []notify.Endpoint, msg notify.Message) {
 		case notify.KindSlack:
 			fmt.Fprintf(w, "\n----- %s markdown -----\n%s\n", ep.Name(), msg.SlackMarkdown())
 		}
+	}
+}
+
+// PrintFileDryRun writes what `message -file -dry-run` would do for every
+// endpoint, without reading or uploading the file.
+func PrintFileDryRun(w io.Writer, endpoints []notify.Endpoint, file notify.File) {
+	fmt.Fprintln(w, "message: dry-run, nothing below will actually be sent")
+	for i, ep := range endpoints {
+		if i > 0 {
+			fmt.Fprintln(w)
+		}
+		if !ep.SupportsFile() {
+			fmt.Fprintf(w, "===== %s file (unsupported) =====\n%v\n", ep.Name(), ep.FileSupportError())
+			continue
+		}
+		fmt.Fprintf(w, "===== %s file =====\nFile: %s\nSize: %d bytes\n", ep.Name(), file.Name, file.Size)
 	}
 }

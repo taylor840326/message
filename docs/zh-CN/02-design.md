@@ -53,6 +53,7 @@ message [选项] -- <命令> [参数...]
 ```console
 message [选项] <命令> [参数...]
 message [选项] -- <命令> [参数...]
+message [选项] -file <路径>
 ```
 
 - `flag.FlagSet` 遇到第一个非选项参数即停止解析，之后所有参数（包括 `-x`）都归子命令；
@@ -69,6 +70,7 @@ message [选项] -- <命令> [参数...]
 | `-d` | false | 在脱离终端的后台 worker 中运行命令并立即返回 |
 | `-ps` | false | 列出 `message` 启动的任务（前台与后台） |
 | `-status` | "" | 查看单个任务（id 为 `-ps` 显示的 PID） |
+| `-file` | "" | 把本地文件上传到已配置的机器人后退出；不能与 `-d`/`-ps`/`-status` 或命令参数同用 |
 
 ## 4. 执行器
 
@@ -195,6 +197,10 @@ for i, ep := range endpoints:
 | `-d` 后台任务启动失败 | `1` | 错误打印到 stderr |
 | `-ps` / `-status` 成功 | `0` | 打印表格 / 详情 |
 | `-ps` / `-status` 读取状态失败或任务不存在 | `1` | 错误打印到 stderr |
+| `-file` 发送成功（至少一个支持渠道成功且无支持渠道失败） | `0` | `sendFileCommand` |
+| `-file` 发送失败（支持渠道失败，或没有任何已配置渠道支持文件） | `1` | 错误打印到 stderr |
+| `-file` 文件不存在/为目录/未设置 `MESSAGE_ROBOT` | `1` | 错误打印到 stderr |
+| `-file` 与 `-d`/`-ps`/`-status` 或命令参数同用 | `2` | usage 错误打印到 stderr |
 
 ## 9. 边界情况
 
@@ -211,6 +217,11 @@ for i, ep := range endpoints:
 | `-d` 后台日志 | 输出持续追加到每任务日志文件，不做轮转；需要时手动清理 `<state>/logs/` 下的旧文件 |
 | 进程已消失的任务记录 | `-ps` / `-status` 将其标记为 `stale`；不提供自动重启与重试 |
 | `-d` 与 `-ps` / `-status` 同时出现 | `-ps` / `-status` 优先并打印已有任务，`-d` 被忽略 |
+| `-file` 与 `-d` / `-ps` / `-status` / 命令参数同用 | 明确报错并退出 `2`（文件模式互斥，不能执行命令） |
+| `-file` 路径不存在或为目录 | stderr 报错并退出 `1`；不产生网络请求 |
+| `-file` 配置了不支持渠道 | 飞书/钉钉/Slack 打印 `message: file delivery skipped <Channel>(<redacted>): ... not supported`，不发请求、不计入成功；混合配置中只要支持渠道成功仍算成功 |
+| `-file` 企业微信文件超过 20 MiB | 上传前拒绝并给出 20 MiB 上限错误；视为该支持渠道失败 |
+| `-file -dry-run` | 支持渠道打印文件名/大小，其他渠道打印不支持原因；不读取文件内容、不产生网络请求 |
 
 ## 10. 测试策略
 
@@ -222,6 +233,7 @@ for i, ep := range endpoints:
 - 可引用性：临时模块 `replace` 到本仓库，`go build` 后调用 `Execute/Report/SendAll/notify.ParseRobots`（验证 `internal/` 已消失、导出面够用）；
 - 任务登记表：`jobs_test.go` 覆盖保存/读取/列出往返、非法 id、记录不存在、空状态与 stale 检测（用短命 `sh` 取得死 PID）；
 - 后台模式：`cmd/message/main_test.go` 构建二进制后执行 `-d -dry-run -- sh -c 'echo daemon-hello; sleep 0.3; exit 5'`，断言父进程立即返回、任务记录最终为 `failed` 且退出码 `5`、日志包含命令输出与 dry-run 内容，且 `-ps` / `-status` 能查到该任务。
+- 文件上传：`notify/file_test.go` 覆盖支持矩阵（企业微信/Discord 支持，飞书/钉钉/Slack 不支持）、企业微信 multipart `upload_media` + `msgtype=file` 流程、上传 `errcode` 错误、20 MiB 上传前拒绝、Discord multipart `payload_json`/`files[0]` 与错误 JSON、路径缺失/目录校验；`send_test.go` 覆盖 `SendFiles` 下标对齐与 `PrintFileDryRun`；`cmd/message/main_test.go` 覆盖 `-file -dry-run`、仅不支持渠道时失败、`httptest` 下企业微信+Slack 混合发送、文件缺失/目录与非法参数组合。
 
 ## 11. 项目结构与库化
 
@@ -236,7 +248,7 @@ message/
 ├── message.go             # package message：Version、usageText、Main（CLI 编排、-d/-ps/-status）
 ├── exec.go                # Result、Execute/ExecuteWith、ExitStatus、Hostname
 ├── shell.go               # JoinCommand、ShellQuote
-├── send.go                # Report、SendAll、Notify、PrintDryRun
+├── send.go                # Report、SendAll、SendFiles、Notify、PrintDryRun、PrintFileDryRun
 ├── jobs.go                # 任务登记表：Job、StateDir、SaveJob/ReadJob/ListJobs、stale 检测
 ├── proc_unix.go           # ProcessAlive：kill(pid, 0)
 ├── proc_windows.go        # ProcessAlive：OpenProcess + GetExitCodeProcess
@@ -250,7 +262,9 @@ message/
 │   ├── feishu.go
 │   ├── dingtalk.go         # 钉钉 markdown + 可选 HMAC-SHA256 加签
 │   ├── slack.go            # Slack mrkdwn Incoming Webhook
-│   ├── discord.go          # Discord embed 频道 Webhook
+│   ├── discord.go          # Discord embed 频道 Webhook + multipart 文件上传
+│   ├── file.go             # File、Endpoint.SendFile/SupportsFile/FileSupportError
+│   ├── file_test.go        # 文件上传协议/校验测试
 │   └── notify_test.go
 ├── go.mod                 # module github.com/taylor840326/message
 ├── docs/
@@ -273,6 +287,10 @@ message/
 | `SendAll(endpoints, msg, timeout)` | 并发推送，返回下标对齐的 `[]error` | 嵌进自己的告警链路 |
 | `Notify(argv, endpoints, note, timeout)` | `Execute` + `Report` + `SendAll` 一步到位 | 最省事的库用法 |
 | `PrintDryRun(w, endpoints, msg)` | 渲染将要发送的内容 | 预览 |
+| `SendFiles(endpoints, file, timeout)` | 并发上传文件，返回下标对齐的 `[]error` | Go 调用方发送文件 |
+| `PrintFileDryRun(w, endpoints, file)` | 渲染 `-file -dry-run` 将要发送的内容 | 文件发送预览 |
+| `notify.File` | 本地文件描述（`Path`、`Name`、`Size`） | 传给 `Endpoint.SendFile` |
+| `Endpoint.SendFile(ctx, file)` / `SupportsFile()` / `FileSupportError()` | 通过端点 Webhook 上传文件；报告渠道是否支持 | 渠道文件发送 |
 | `Main(args, stdin, stdout, stderr)` | 完整 CLI，返回退出码 | 自己包一层 main |
 | `notify.ParseRobots(env)` | `MESSAGE_ROBOT` → `[]Endpoint` | 复用配置解析 |
 
@@ -319,3 +337,33 @@ message/
 - **重新执行自身而非 `fork`**：保持可移植（Go 运行时不做不安全 fork），并保证后台进程继承同一二进制与相同参数解析；
 - **日志文件而非管道**：worker 不会因终端消失而阻塞，也不依赖父进程存活，但日志会持续增长、不轮转；
 - **状态目录可覆盖**（`MESSAGE_STATE_DIR`）：让测试和多用户彼此的记录与真实 home 目录隔离。
+
+## 13. 文件发送（`-file`，R15）
+
+### 13.1 能力矩阵
+
+| 渠道 | Webhook 文件上传 | 原因 |
+| --- | --- | --- |
+| 企业微信 | 支持 | `upload_media?type=file`（multipart 字段 `media`）返回 `media_id`，再 POST `{"msgtype":"file","file":{"media_id":...}}`；文件上限 20 MiB。 |
+| Discord | 支持 | 一次 multipart POST：`payload_json={}` + 文件字段 `files[0]`；2xx 成功，否则输出 JSON `code`/`message`。 |
+| 飞书 | 不支持 | Incoming Webhook 不能上传文件（需要 bot API / 云盘，依赖 tenant token）。 |
+| 钉钉 | 不支持 | 自定义 Webhook 机器人没有媒体上传凭证。 |
+| Slack | 不支持 | Incoming Webhook 不能带附件；上传文件需要 bot token 与 `files.upload`。 |
+
+该矩阵由 `Endpoint.SupportsFile()` / `FileSupportError()` 显式编码：新增渠道只改一个 switch 与对应发送文件。
+
+### 13.2 CLI 行为
+
+- `message -file <路径>` 是仅发文件模式：在 version 处理之后、`-ps`/`-status` 之前调用 `sendFileCommand`；不执行命令、不登记任务。
+- 校验：`os.Stat` 必须是普通文件（缺失 `message: cannot read file: ...` / 目录 `message: <path> is a directory`，退出 `1`）；`MESSAGE_ROBOT` 必须能解析且非空（退出 `1`）；与 `-d`/`-ps`/`-status` 或任何位置参数同用 → usage 错误，退出 `2`。
+- `-dry-run`：`PrintFileDryRun` 对支持渠道打印 `===== <Channel> file =====`、`File: <name>`、`Size: <n> bytes`；其他渠道打印 `===== <Channel> file (unsupported) =====` 与原因；不打开文件、不发请求。至少一个已配置渠道支持文件时退出 `0`，否则 `1`。
+- 发送：`SendFiles` 并发调用所有端点的 `Endpoint.SendFile`，每个渠道使用独立 `-timeout` context，返回下标对齐的 `[]error`。CLI 对成功打印 `message: delivered file <name> to <Channel>`（`-quiet` 静默）、对不支持渠道打印 `message: file delivery skipped <Channel>(<redacted>): ...`、对失败打印 `message: file delivery failed <Channel>(<redacted>): ...`，各组内排序后输出。
+- 退出码：至少一个支持渠道成功且无支持渠道失败为 `0`；支持渠道失败或没有任何已配置渠道支持文件为 `1`。仅跳过的非支持渠道不会让命令成功。
+- 不泄露凭证：失败/跳过行均经 `Endpoint.Redacted()`；dry-run 只打印渠道名、文件名与大小。
+
+### 13.3 取舍
+
+- **复用现有 `MESSAGE_ROBOT`** 而不是新增上传凭证：配置与安全模型不变；不支持上传的渠道得到明确跳过提示，而不是静默丢弃。
+- **独立的 `SendFile` 链路** 而不是复用 `Send(ctx, Message)`：消息推送与文件上传协议不同（multipart vs JSON），退出语义也不同（文件模式没有被包装命令）。共享 `Endpoint`、`File` 与并发 `SendFiles` 模式让两条链路都保持简单。
+- **企业微信上传前大小检查**：避免发送必然被接口拒绝的上传，并给出明确的 `20 MiB` 错误；Discord 依赖服务端响应并输出其 JSON 错误。
+- **不处理目录/压缩包**：用户传入具体文件；打包由调用方负责。
