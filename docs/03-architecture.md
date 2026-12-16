@@ -43,6 +43,13 @@ message/
 ├── exec.go                      # Result, Execute/ExecuteWith, ExitStatus, Hostname
 ├── shell.go                     # JoinCommand, ShellQuote
 ├── send.go                      # Report, SendAll, Notify, PrintDryRun
+├── jobs.go                      # Job registry (StateDir, SaveJob/ReadJob/ListJobs, stale detection)
+├── proc_unix.go                 # ProcessAlive via kill(pid, 0)
+├── proc_windows.go              # ProcessAlive via OpenProcess + GetExitCodeProcess
+├── daemon.go                    # spawnDaemon, daemon child env markers
+├── daemon_unix.go               # setsid attribute
+├── daemon_windows.go            # detached process group / hidden window attributes
+├── jobs_test.go                 # job registry unit tests
 ├── shell_test.go                # JoinCommand/ShellQuote unit tests
 ├── exec_test.go                 # executor: exit codes, start failure, empty argv
 ├── send_test.go                 # Report mapping, SendAll index alignment, dry-run rendering
@@ -105,6 +112,30 @@ type Message struct {               // complete result of one command execution
 - `Endpoint.Key` has two forms (bare key / full URL), normalized by `webhookURL()`, so upper layers do not need to distinguish them.
 - `Message` is an immutable DTO: `Send` only reads it, and all three rendering methods derive from it, guaranteeing that "WeCom / Feishu / dry-run all see the same facts".
 
+Job registry (root package):
+
+```go
+type Job struct {
+	ID       string     `json:"id"`        // decimal string of the worker PID
+	PID      int        `json:"pid"`
+	Command  string     `json:"command"`
+	Start    time.Time  `json:"start"`
+	End      *time.Time `json:"end,omitempty"`
+	Status   string     `json:"status"`    // running | completed | failed | stale
+	ExitCode *int       `json:"exit_code,omitempty"`
+	Signal   string     `json:"signal,omitempty"`
+	LogPath  string     `json:"log_path,omitempty"`
+}
+func (j Job) Duration() time.Duration
+func StateDir() string
+func SaveJob(j Job) error
+func ReadJob(id string) (Job, error)
+func ListJobs() ([]Job, error)
+func ProcessAlive(pid int) bool
+```
+
+On-disk layout: `<StateDir>/jobs/<pid>.json` (atomic rename; directory `0700`, files `0600`) and `<StateDir>/logs/daemon-<unixnano>.log` for background jobs. `StateDir` is `$MESSAGE_STATE_DIR` or `~/.message`.
+
 ## 4. Key sequences
 
 ### 4.1 Normal execution
@@ -131,6 +162,33 @@ message ── Send ──► 404/timeout ──► collect errors ──► pri
 
 The push path has **no write access whatsoever** to the exit code: `SendAll` only returns errors in an index-aligned slice, and `Main` prints them and still does `return res.ExitCode`.
 
+### 4.3 Background execution (`-d`)
+
+```
+shell            message (parent)        worker (same binary)         job log
+  │ message -d -- cmd   │
+  ├────────────────────►│ spawnDaemon
+                        ├──── re-exec self with _MESSAGE_DAEMON=1 ──────────────►│
+                        │     _MESSAGE_LOG_PATH=<log>, setsid/detached
+                        │     stdin=/dev/null, stdout/stderr → log
+  │◄─ job id + log path ┤                       │ write Job{running}
+                        │                       ├ ExecuteWith(cmd) ──► child command
+                        │                       │ update Job{completed/failed}
+                        │                       ├ Report / SendAll / dry-run
+  │◄─ exit 0 ───────────┤                       │◄──── exit code ───────────┤
+                        │                       │ (worker exits)
+```
+
+In `-d` mode the parent does not run the command; it only spawns the worker and exits `0`. The worker's job record and log are the durable result.
+
+### 4.4 Foreground job record
+
+```
+message (foreground): write Job{running} → ExecuteWith → update Job{completed|failed} → Report → SendAll → exit with the child's exit code
+```
+
+A job registry write failure is only printed to stderr; it neither blocks the command nor changes its exit code.
+
 ## 5. Error model
 
 | Layer | Error source | Handling | User visibility |
@@ -141,6 +199,8 @@ The push path has **no write access whatsoever** to the exit code: `SendAll` onl
 | Configuration layer | invalid `MESSAGE_ROBOT` | print, then skip pushing; exit code unchanged | stderr |
 | Transport layer | HTTP non-200 / business errcode / timeout | aggregate, sort, and print; exit code unchanged | stderr |
 | Rendering layer | JSON encoding failure | virtually impossible (plain structs); failure is counted as an error for that channel | stderr |
+| Job registry layer | state directory unwritable / record write fails | print to stderr, command still runs; `-ps`/`-status` return `1` | stderr |
+| Daemon layer | `-d` fails to spawn the worker | print `message: cannot start in background: ...`, exit `1` | stderr |
 
 Principle: **errors only degrade, never escalate**—an error at any layer never changes the semantics of the "wrapped command".
 
@@ -154,6 +214,7 @@ Language policy (English-first): code comments and all user-visible strings—th
 | GitHub Actions credentials | workflows are abused to rewrite a release | `ci.yml` is read-only; `release.yml` grants only `contents: write` and is triggered only by tags |
 | Supply chain | dependency poisoning | zero third-party dependencies at runtime; CI uses only official actions (`actions/*`) and `softprops/action-gh-release` |
 | Sending to the wrong robot | a bare token is mistaken for another channel | the parser rejects tokens without a channel prefix (design D9) |
+| Job records and daemon logs | command lines, output, and notification content on disk | state directory `0700`, files `0600`; the token exists only in `MESSAGE_ROBOT` and is never written to job records or logs (the dry-run rendering itself contains no token) |
 
 ## 7. Build and release architecture
 
@@ -195,6 +256,8 @@ Adding a channel (for example DingTalk/Telegram) touches a fixed set of five pla
 Adding a message field: add the field to `Message` → insert it at the right position in `fields()` → all three renderings pick it up automatically → add rendering unit tests. **Do not** assemble fields separately in `wecom.go`/`feishu.go`, or the three renderings will drift.
 
 Adding a CLI option: `fs.Bool/Duration` in `message.Main` (`cmd/message` only wires things up and holds no flags), and keep the behavior "stop at the first non-option argument" (design D11).
+
+Adding a job field: add it to `Job` in `jobs.go` and (if `-status` should show it) update the formatting in `message.go`; keep the fixed header of `-ps`. Platform-specific process/daemon primitives live in build-tagged `proc_<os>.go` / `daemon_<os>.go`; a new platform must implement `ProcessAlive` and `daemonSysProcAttr`.
 
 The same English-first policy applies here: new code comments and user-visible strings are English, and the English `docs/*.md` page is updated before the `docs/zh-CN/` mirror.
 
@@ -243,3 +306,13 @@ The same English-first policy applies here: new code comments and user-visible s
 | Release | deleted the previous tag/Release, then pushed the new `v0.2.0`: run `49219919387` | success, 6 artifacts + `checksums.txt` |
 | Asset checksums | `gh release download v0.2.0 --repo taylor840326/message` then `shasum -a 256 -c checksums.txt` | all 6 files `OK` |
 | Public output | `./message-v0.2.0-darwin-arm64 -version` / `-dry-run` / `-- sh -c 'exit 7'` | `message v0.2.0`; dry-run renders English text for both channels; exit code `7` |
+
+### 9.5 Job tracking and daemon mode (local verification, no release yet)
+
+| Check | Command / run | Result |
+| --- | --- | --- |
+| Format / static analysis / unit tests | `make check` | all 3 packages pass (including the new `jobs_test.go` and background CLI test) |
+| Cross-compile | `GOOS=linux GOARCH=amd64 go build ./...` / `GOOS=windows GOARCH=amd64 go build ./...` | pass (Unix and Windows process/daemon implementations compile) |
+| Foreground job record | `MESSAGE_STATE_DIR=<tmp> message -dry-run -quiet -- sh -c 'echo fg'` then `-ps` | `completed`, exit code 0, command recorded, log `-` |
+| Background mode | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo MESSAGE_BODY=demo message -d -dry-run -- sh -c 'echo hi-from-daemon; sleep 2; exit 3'` | parent returns immediately and prints job id + log path; `-ps` immediately shows `running`, 2 s later `failed`/`3`/`2s`; the log contains the command output and the full English dry-run rendering; `-status` at the end shows failed/exit code 3/end time |
+| Stale detection | unit test `TestListJobsMarksStale` (dead PID from `sh -c exit 0`) | record becomes `stale`, `Duration()` is 0 |

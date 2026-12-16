@@ -66,6 +66,9 @@ message [选项] -- <命令> [参数...]
 | `-quiet` | false | 不打印「已推送 xx」成功提示 |
 | `-timeout` | `10s` | 每个渠道的推送超时 |
 | `-version` | false | 打印 `message <version>` |
+| `-d` | false | 在脱离终端的后台 worker 中运行命令并立即返回 |
+| `-ps` | false | 列出 `message` 启动的任务（前台与后台） |
+| `-status` | "" | 查看单个任务（id 为 `-ps` 显示的 PID） |
 
 ## 4. 执行器
 
@@ -174,6 +177,10 @@ for i, ep := range endpoints:
 | `-h` | `0` | `flag.ErrHelp` |
 | `MESSAGE_ROBOT` 非法 | 子命令退出码 | 只打印错误、跳过推送 |
 | 推送失败 | 子命令退出码 | 只打印错误 |
+| `-d` 后台任务启动成功 | `0` | 父进程在 worker 启动后立即返回 |
+| `-d` 后台任务启动失败 | `1` | 错误打印到 stderr |
+| `-ps` / `-status` 成功 | `0` | 打印表格 / 详情 |
+| `-ps` / `-status` 读取状态失败或任务不存在 | `1` | 错误打印到 stderr |
 
 ## 9. 边界情况
 
@@ -186,6 +193,10 @@ for i, ep := range endpoints:
 | `MESSAGE_BODY` 含换行 | 原样进入消息（多行备注），仅在超过 2000 rune 时截断 |
 | 命令名含空格 | 不可能：argv 已经由 shell 切分；`JoinCommand` 只负责还原显示 |
 | Windows | 信号部分退化（无 SIGTERM 概念），退出码与退出捕获照常；三平台共用一套代码 |
+| `-d` 运行交互式命令 | stdin 为 `/dev/null`，stdout/stderr 写入任务日志，交互提示会读到 EOF、TUI 不会渲染；`-d` 只用于非交互任务 |
+| `-d` 后台日志 | 输出持续追加到每任务日志文件，不做轮转；需要时手动清理 `<state>/logs/` 下的旧文件 |
+| 进程已消失的任务记录 | `-ps` / `-status` 将其标记为 `stale`；不提供自动重启与重试 |
+| `-d` 与 `-ps` / `-status` 同时出现 | `-ps` / `-status` 优先并打印已有任务，`-d` 被忽略 |
 
 ## 10. 测试策略
 
@@ -194,7 +205,9 @@ for i, ep := range endpoints:
 - `cmd/message`：只测 CLI 接线——`-version`、`-h`、无命令、未知选项、`--` 之后的参数归子命令、退出码透传、`-dry-run` 输出双渠道渲染（用缓冲替代真实 stdio，不碰网络）；
 - CI 跑 `gofmt -l` + `go vet` + `go test -race`；
 - 端到端：`-dry-run` 验证渲染；真实 webhook 由使用者自测（仓库不保存任何 token）；
-- 可引用性：临时模块 `replace` 到本仓库，`go build` 后调用 `Execute/Report/SendAll/notify.ParseRobots`（验证 `internal/` 已消失、导出面够用）。
+- 可引用性：临时模块 `replace` 到本仓库，`go build` 后调用 `Execute/Report/SendAll/notify.ParseRobots`（验证 `internal/` 已消失、导出面够用）；
+- 任务登记表：`jobs_test.go` 覆盖保存/读取/列出往返、非法 id、记录不存在、空状态与 stale 检测（用短命 `sh` 取得死 PID）；
+- 后台模式：`cmd/message/main_test.go` 构建二进制后执行 `-d -dry-run -- sh -c 'echo daemon-hello; sleep 0.3; exit 5'`，断言父进程立即返回、任务记录最终为 `failed` 且退出码 `5`、日志包含命令输出与 dry-run 内容，且 `-ps` / `-status` 能查到该任务。
 
 ## 11. 项目结构与库化
 
@@ -206,10 +219,17 @@ message/
 │   └── message/
 │       ├── main.go        # package main：main() → os.Exit(run(...))，run 转发给 message.Main
 │       └── main_test.go   # CLI 级测试（flag/help/--/退出码/dry-run）
-├── message.go             # package message：Version、usageText、Main（CLI 编排）
+├── message.go             # package message：Version、usageText、Main（CLI 编排、-d/-ps/-status）
 ├── exec.go                # Result、Execute/ExecuteWith、ExitStatus、Hostname
 ├── shell.go               # JoinCommand、ShellQuote
 ├── send.go                # Report、SendAll、Notify、PrintDryRun
+├── jobs.go                # 任务登记表：Job、StateDir、SaveJob/ReadJob/ListJobs、stale 检测
+├── proc_unix.go           # ProcessAlive：kill(pid, 0)
+├── proc_windows.go        # ProcessAlive：OpenProcess + GetExitCodeProcess
+├── daemon.go              # spawnDaemon、后台子进程环境标记
+├── daemon_unix.go         # setsid 进程属性
+├── daemon_windows.go      # detached 进程组 / 隐藏窗口属性
+├── jobs_test.go           # 任务登记表单测
 ├── notify/                # 公开通知包：模型/渲染/解析/协议（原 internal/notify）
 │   ├── notify.go
 │   ├── wecom.go
@@ -254,3 +274,31 @@ message/
 - **文档英文为主、中文镜像**：`docs/` 为英文主版本，`docs/zh-CN/` 逐文件镜像，每页顶部有 `English | 简体中文` 语言行。
 - **README 英文 + 语言选择**：`README.md` 为英文并链接简体中文 `README.zh-CN.md`。
 - **提交信息英文**：git 提交信息同样用英文，与代码语言一致。
+
+## 12. 任务跟踪与后台模式（R12/R13）
+
+### 12.1 任务登记表
+
+`message` 把每个执行过的命令登记到本地状态目录：
+
+- `StateDir()`：`$MESSAGE_STATE_DIR`，否则 `~/.message`（取不到用户目录时回落到 `<tmp>/message`）。
+- 记录位于 `<state>/jobs/<pid>.json`；后台日志位于 `<state>/logs/daemon-<unixnano>.log`。
+- `Job` 字段：`id`（子进程 PID 字符串）、`pid`、`command`（shell 引号还原后的显示）、`start`、`end`（结束前省略）、`status`（`running` | `completed` | `failed` | `stale`）、`exit_code`（指针，结束前省略）、`signal`、`log_path`（仅后台任务）。
+- 写入是原子的：JSON 先写同目录临时文件再 `rename`；目录 `0700`，文件 `0600`。
+- 生命周期：`ExecuteWith` **之前**写 `running` 记录；`Wait` 返回后用 `end`、`exit_code`、`signal` 与 `completed`/`failed` 更新；之后的渲染与推送流程不变。
+- 存活判定：`ProcessAlive(pid)` 在 Unix 用 `kill(pid, 0)`（nil 或 `EPERM` 视为存活），Windows 用 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess`（`STILL_ACTIVE`）。`ListJobs` / `-status` 会把进程已不存在的 `running` 记录标记为 `stale`。
+- `ListJobs` 排序为 running 优先、`start` 倒序；`-ps` 用 `text/tabwriter` 输出 `PID STATUS EXIT ELAPSED COMMAND LOG` 表；`-status <id>` 输出记录字段（时间用 RFC 3339）。
+
+### 12.2 后台模式（`-d`）
+
+- `message -d [选项] -- cmd ...` 重新执行同一个可执行文件，由 `childArgsFor` 重建 message 选项（`-dry-run`、`-quiet`、`-timeout <d>`、`--`、原始 argv）并附加两个环境标记：`_MESSAGE_DAEMON=1`、`_MESSAGE_LOG_PATH=<log>`。
+- `spawnDaemon` 创建日志文件，stdin 指向空设备，stdout/stderr 指向日志，以脱离终端的进程属性启动子进程（Unix 为 `setsid`；Windows 为 `CREATE_NEW_PROCESS_GROUP|DETACHED_PROCESS|CREATE_NO_WINDOW` 且隐藏窗口），把子进程 PID 作为任务 id 返回。父进程打印任务 id 与日志路径后退出 `0`；启动失败打印 `message: cannot start in background: ...` 并退出 `1`。
+- worker 识别到标记后，用 `_MESSAGE_LOG_PATH` 作为任务的日志路径，其余完全走前台路径：写记录 → 执行 → 更新记录 → 渲染 → 推送（或 dry-run）。worker 的退出码记录在任务记录与日志中，通知效果与前台一致。
+- `-ps` / `-status` 在后台分支之前处理，因此绝不会启动 worker。
+
+### 12.3 取舍
+
+- **用 PID 作任务 id**：`-ps` 与日志路径保持人类可读、无需额外映射文件；代价是长时间空闲记录可能有 PID 复用歧义（存活检查能缓解但不能消除）；
+- **重新执行自身而非 `fork`**：保持可移植（Go 运行时不做不安全 fork），并保证后台进程继承同一二进制与相同参数解析；
+- **日志文件而非管道**：worker 不会因终端消失而阻塞，也不依赖父进程存活，但日志会持续增长、不轮转；
+- **状态目录可覆盖**（`MESSAGE_STATE_DIR`）：让测试和多用户彼此的记录与真实 home 目录隔离。

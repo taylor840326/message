@@ -18,6 +18,8 @@ $ MESSAGE_ROBOT=wecom:<key>,feishu:<token> message -- make -j8
 - 多平台交叉编译：Linux / macOS / Windows × amd64 / arm64（GitHub Actions 打 tag 自动发布）
 - 推送失败只打印到 stderr，不改变命令本身的退出码
 - 可作为 Go 库引用（`message.Execute` / `Report` / `SendAll` / `notify.ParseRobots`），也可只取其中一段
+- 本地任务登记表跟踪它启动的每个命令：`message -ps` 列出运行中/已结束任务，`message -status <id>` 查看详情
+- 后台模式：`message -d -- cmd` 脱离终端运行命令，输出写入每任务日志，通知效果与前台一致
 
 ## 文档
 
@@ -52,6 +54,9 @@ $ go install github.com/taylor840326/message/cmd/message@latest
 ```console
 message [选项] -- <命令> [参数...]
 message [选项] <命令> [参数...]
+message -d [选项] -- <命令> [参数...]
+message -ps
+message -status <任务id>
 ```
 
 `message` 会解析自己的选项，遇到第一个非选项参数（或 `--`）后，剩下的全部原样交给子进程。因此子命令自己的参数即使和 `message` 的选项同名也不会被误吃：
@@ -68,6 +73,9 @@ $ message -- ls --version   # --version 属于 ls
 | `-quiet` | 不打印推送成功信息 |
 | `-timeout 10s` | 单次推送的超时时间 |
 | `-version` | 打印版本号 |
+| `-d` | 在脱离终端的后台 worker 中运行命令并立即返回 |
+| `-ps` | 列出 `message` 启动的任务（前台与后台） |
+| `-status <id>` | 查看单个任务（id 为 `-ps` 显示的 PID） |
 
 ### 环境变量
 
@@ -75,6 +83,7 @@ $ message -- ls --version   # --version 属于 ls
 | --- | --- |
 | `MESSAGE_ROBOT` | **必填**。机器人凭证，见下方格式；未设置时只执行命令、不推送 |
 | `MESSAGE_BODY` | 特殊说明，会出现在消息最后一行；未设置时该行留空 |
+| `MESSAGE_STATE_DIR` | 任务记录与后台日志的存放目录（默认 `~/.message`） |
 
 `MESSAGE_ROBOT` 支持以下写法，多个渠道用逗号分隔，会并发推送：
 
@@ -120,12 +129,41 @@ Note: nightly build
 | 命令无法启动（不存在、无权限） | `127` |
 | `message` 参数错误 | `2` |
 | 推送失败 | 不改变退出码，只在 stderr 提示 |
+| `-d` 后台任务启动成功 | `0`（父进程在 worker 启动后立即返回） |
+| `-d` 后台任务启动失败 | `1` |
+| `-ps` / `-status` 失败或任务不存在 | `1` |
 
 ### 先预览，再发送
 
 ```console
 $ MESSAGE_ROBOT=wecom:demo MESSAGE_BODY="夜间构建" message -dry-run -- sh -c 'echo hi; sleep 1'
 ```
+
+### 后台运行与任务跟踪
+
+用 `-d` 在后台运行非交互命令；worker 保持相同选项、渲染与推送效果，stdout/stderr 写入每任务日志文件：
+
+```console
+$ MESSAGE_ROBOT=wecom:<key>,feishu:<token> message -d -- ./nightly.sh
+message: started in background
+  job: 83142
+  log: /home/me/.message/logs/daemon-1797411588961835000.log
+```
+
+父进程打印任务 id（即 worker 的 PID）与日志路径后立即退出 `0`；任务的退出码与通知结果记录在任务记录和日志中，不体现在父进程退出码上。
+
+`message` 启动的每个命令（前台或后台）都会登记在 `~/.message/jobs/`（可用 `MESSAGE_STATE_DIR` 覆盖）。查看方式：
+
+```console
+$ message -ps
+PID    STATUS     EXIT  ELAPSED  COMMAND             LOG
+83168  completed  0     0s       sh -c 'echo fg'     -
+83142  running    -     1s       ./nightly.sh        /home/me/.message/logs/daemon-1797411588961835000.log
+
+$ message -status 83142
+```
+
+进程已消失的 running 记录会显示为 `stale`。任务跟踪只覆盖 `message` 启动的任务（不是通用进程扫描器），后台日志不做轮转，需要时手动清理 `<state>/logs/` 下的旧文件。
 
 ## 作为库使用
 

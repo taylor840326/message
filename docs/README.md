@@ -33,3 +33,4 @@ Note: daily build
 - A failed push is written only to stderr and never changes the exit code
 - Zero third-party dependencies at runtime, a single binary; pushing a `v*` tag automatically publishes artifacts for 6 platforms
 - The layout is `cmd/message` + the root package `message` + the public `notify` package, and it can be imported as a Go library (see README "Using as a library")
+- Every command is tracked locally (`message -ps` / `-status <id>`), and `message -d -- cmd` runs a command detached with a per-job log

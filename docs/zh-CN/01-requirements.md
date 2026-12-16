@@ -38,12 +38,21 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 | R10 | 仓库可作为 Go module 被其他项目 import，所有能力以导出函数提供 | 去掉 `internal/`（语言层面禁止外部 import）；执行、渲染、解析、推送、CLI 入口全部公开 | `go doc` 列出 `Execute/ExecuteWith/Report/SendAll/Notify/PrintDryRun/Main/Result`；外部模块 `replace` 后能编译并调用 |
 | R11 | 项目默认全英文：代码注释、运行时日志/CLI 文案、debug 输出、git 提交信息默认英文；README 默认英文并带语言切换与简体中文镜像；设计文档以英文为主，`docs/zh-CN/` 为镜像 | 英文默认面向开源读者；`MESSAGE_ROBOT` 仍接受中文渠道别名以兼容旧配置 | `git grep -n` 扫描 `*.go` 无中文注释（渠道别名除外）；`message -h`、`-version`、`-dry-run` 与 stderr 提示均为英文；提交信息为英文；`README.md` 为英文并链接 `README.zh-CN.md`；`docs/zh-CN/` 与 `docs/` 一一对应 |
 
+### 2.2 补充需求：运行中程序侦测与后台运行（本轮）
+
+| # | 补充需求 | 解读 | 验收点 |
+| --- | --- | --- | --- |
+| R12 | 能否侦测正在运行的程序 | 在本地任务登记表中跟踪 `message` 启动的每个命令（前台与后台）；`message -ps` 列出任务状态/退出码/耗时，`message -status <id>` 查看单个任务（任务 id = 子进程 PID） | 命令运行中 `-ps` 显示 `running`；结束后记录为 `completed`/`failed` 并带退出码；进程已不存在的 running 记录显示为 `stale`；`-ps` / `-status` 不会启动任何命令 |
+| R13 | 支持通过 `-d` 以 daemon 形式后台运行，效果与前台一致 | `-d` 启动一个脱离终端的 worker 进程执行原命令并立即返回（退出码 0）；worker 保持前台语义：相同选项（`-dry-run`、`-quiet`、`-timeout`、`MESSAGE_BODY`、`MESSAGE_ROBOT`）、相同渲染、相同并发推送、相同任务记录；stdout/stderr 写入状态目录下每任务日志文件 | `message -d -- cmd` 立即返回并打印任务 id 与日志路径；日志包含命令输出与通知内容；命令失败时任务记录以对应退出码记为 `failed`；`message -ps` 能看到后台任务 |
+
 约束：
 
 - **行为语义不变**：CLI 选项、环境变量、三种渲染、退出码映射、推送语义与 v0.1.0 相同；分层只是搬家，不是重写。用户可见文案按 R11 改为英文，这是本轮唯一有意的行为变化。
 - **按 minor 升版并发布 v0.2.0**：结构调整改变了项目布局与导出面（新增可引用 API），按 R7 打 `v0.2.0` tag 走一遍 Release；`Version` 仍由 `-ldflags` 注入，默认 `dev`。
 - **语言策略**：注释、日志、CLI 文案、debug 输出、提交信息此后一律英文；代码里唯一保留的中文是 `MESSAGE_ROBOT` 的渠道别名（`企业微信`、`飞书`），保证旧凭证继续可用。
 - **v0.2.0 重打**：删除已发布的 v0.2.0 tag 与 Release，把「英文优先 + 文档」改动重新打进 v0.2.0 再发布（re-cut），不新增 v0.3.0。
+- **任务跟踪范围（R12）**：只跟踪 `message` 自己启动的命令，这是任务登记表，不是通用进程扫描器；记录用子进程 PID 作 id，PID 复用最多影响存活判定，不会把无关进程显示成任务。
+- **后台模式是薄封装（R13）**：`-d` 只负责脱离进程（Unix 用 setsid，Windows 用 detached 进程组），不做调度、排队、重试、自动重启或日志轮转。任务记录与后台日志位于 `MESSAGE_STATE_DIR`（默认 `~/.message`），可手动清理。
 
 ## 3. 隐含需求（用户没写，但一个「包装器」必须有）
 
@@ -63,8 +72,8 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 
 明确不做，避免把薄壳做成平台：
 
-- **不做任务调度器**：不排队、不重试、不守护进程、不持久化任务状态；
-- **不做日志采集**：不落盘、不上传命令输出（飞书回退文本消息时也不附带输出）；
+- **不做任务调度器**：不排队、不重试、不自动重启、不做依赖编排；`-d` 只启动一个后台任务并登记它；
+- **不做通用进程扫描 / 不做日志采集上传**：任务跟踪仅覆盖 `message` 启动的命令；后台输出只写入本地每任务日志文件（不上传），且不做日志轮转（飞书回退文本消息时仍不附带命令输出）；
 - **不做多级通知策略**（只在结束时发一条，不区分成功/失败发不同群）；
 - **不做飞书签名校验**（要求机器人关闭「签名校验」，见 README）；
 - **不接管 shell 语义**：不解析管道、重定向、通配符——那是 shell 的事，`message` 只接收已经展开的 argv。
@@ -85,3 +94,7 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 - [x] 从 Release 下载的 darwin-arm64 二进制 `--version` 输出 `message v0.1.0`
 - [x] 结构为 `cmd/message/main.go` + 根包 `message`，仓库内不存在 `internal/`
 - [x] 外部模块通过 `replace` 引入本仓库，可编译并调用 `Execute` / `Report` / `SendAll` / `notify.ParseRobots`
+- [x] `message -ps` 列出前台与后台任务；`message -status <id>` 显示单个任务的状态、退出码、耗时与日志路径
+- [x] 进程已消失的 running 任务被显示为 `stale` 而不是 `running`
+- [x] `message -d -- sh -c 'echo hi; sleep 1; exit 5'` 立即返回并打印任务 id 与日志路径，任务记录最终为 `failed`、退出码 `5`
+- [x] 后台任务日志包含命令输出与英文 dry-run 渲染；`-d` 继承 `-dry-run`、`-quiet`、`-timeout` 与 `MESSAGE_BODY`

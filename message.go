@@ -9,7 +9,7 @@
 // behaviour:
 //
 //	res := message.Execute([]string{"make", "-j8"})   // run and measure only
-//	msg := message.Report(res, "nightly build")        // build the payload
+//	msg := message.Report(res, "nightly build")       // build the payload
 //	eps, _ := notify.ParseRobots("wecom:abc")        // any number of robots
 //	errs := message.SendAll(eps, msg, 10*time.Second) // deliver concurrently
 //
@@ -25,6 +25,9 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strconv"
+	"strings"
+	"text/tabwriter"
 	"time"
 
 	"github.com/taylor840326/message/notify"
@@ -42,11 +45,16 @@ const usageText = `message - run a command and push the result to WeCom / Feishu
 Usage:
   message [options] -- <command> [args...]
   message [options] <command> [args...]
+  message -ps
+  message -status <job-id>
 
 Options:
+  -d              run the command in the background and return immediately
   -dry-run        print what would be sent, without sending it
   -quiet          do not print delivery results
   -timeout 10s    timeout for each delivery
+  -ps             list jobs started by message (foreground and background)
+  -status <id>    show one job by id (the PID shown by -ps)
   -version        print the version and exit
 
 Environment:
@@ -56,13 +64,21 @@ Environment:
                     {"wecom":"<key>","feishu":"<token>"}
                     https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>
   MESSAGE_BODY    extra note; the line is left empty when unset
+  MESSAGE_STATE_DIR
+                  directory for job records and background logs
+                  (default ~/.message)
 
 Examples:
   MESSAGE_ROBOT=wecom:abc,feishu:def message -- make -j8
   MESSAGE_BODY="nightly build" MESSAGE_ROBOT=... message -- ./deploy.sh prod
+  MESSAGE_ROBOT=... message -d -- ./nightly.sh
+  message -ps
+  message -status 12345
 
 The exit code is the wrapped command's; a failed notification only prints to
-stderr and never changes the exit code.
+stderr and never changes the exit code. With -d the parent exits 0 once the
+background job has been started; the command's exit code and notification
+appear in the job record and the job log.
 `
 
 // Main implements the message command line: it parses args, runs the wrapped
@@ -83,6 +99,9 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		dryRun      = fs.Bool("dry-run", false, "print what would be sent, without sending it")
 		quiet       = fs.Bool("quiet", false, "do not print delivery results")
 		timeout     = fs.Duration("timeout", 10*time.Second, "timeout for each delivery")
+		daemon      = fs.Bool("d", false, "run the command in the background and return immediately")
+		listJobs    = fs.Bool("ps", false, "list jobs started by message")
+		statusJob   = fs.String("status", "", "show one job by id")
 	)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -94,6 +113,12 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "message %s\n", Version)
 		return 0
 	}
+	if *listJobs {
+		return listJobsCommand(stdout, stderr)
+	}
+	if *statusJob != "" {
+		return statusJobCommand(*statusJob, stdout, stderr)
+	}
 
 	argv := fs.Args()
 	if len(argv) == 0 {
@@ -101,7 +126,35 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	if *daemon && !isDaemonChild() {
+		childArgs := childArgsFor(*dryRun, *quiet, *timeout, argv)
+		jobID, logPath, err := spawnDaemon(childArgs)
+		if err != nil {
+			fmt.Fprintf(stderr, "message: cannot start in background: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "message: started in background\n  job: %s\n  log: %s\n", jobID, logPath)
+		return 0
+	}
+
+	logPath := ""
+	if isDaemonChild() {
+		logPath = os.Getenv(daemonLogEnv)
+	}
+	job := Job{
+		ID:      strconv.Itoa(os.Getpid()),
+		PID:     os.Getpid(),
+		Command: JoinCommand(argv),
+		Start:   time.Now(),
+		Status:  JobRunning,
+		LogPath: logPath,
+	}
+	if err := SaveJob(job); err != nil {
+		fmt.Fprintf(stderr, "message: cannot write job record: %v\n", err)
+	}
+
 	res := ExecuteWith(argv, stdin, stdout, stderr)
+	recordJobResult(job, res, stderr)
 	msg := Report(res, os.Getenv("MESSAGE_BODY"))
 
 	endpoints, err := notify.ParseRobots(os.Getenv("MESSAGE_ROBOT"))
@@ -134,4 +187,97 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "message: delivery failed %s\n", f)
 	}
 	return res.ExitCode
+}
+
+// childArgsFor rebuilds the message options for the detached worker process,
+// followed by "--" and the wrapped command.
+func childArgsFor(dryRun, quiet bool, timeout time.Duration, argv []string) []string {
+	var args []string
+	if dryRun {
+		args = append(args, "-dry-run")
+	}
+	if quiet {
+		args = append(args, "-quiet")
+	}
+	args = append(args, "-timeout", timeout.String(), "--")
+	return append(args, argv...)
+}
+
+func listJobsCommand(stdout, stderr io.Writer) int {
+	jobs, err := ListJobs()
+	if err != nil {
+		fmt.Fprintf(stderr, "message: cannot list jobs: %v\n", err)
+		return 1
+	}
+	if len(jobs) == 0 {
+		fmt.Fprintln(stdout, "message: no jobs")
+		return 0
+	}
+	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "PID\tSTATUS\tEXIT\tELAPSED\tCOMMAND\tLOG")
+	for _, job := range jobs {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
+			job.ID, job.Status, jobExit(job), jobElapsed(job),
+			oneLine(job.Command), oneLine(emptyDash(job.LogPath)))
+	}
+	_ = w.Flush()
+	return 0
+}
+
+func statusJobCommand(id string, stdout, stderr io.Writer) int {
+	job, err := ReadJob(id)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(stderr, "message: job %s not found\n", id)
+		} else {
+			fmt.Fprintf(stderr, "message: %v\n", err)
+		}
+		return 1
+	}
+	refreshJob(&job)
+	fmt.Fprintf(stdout, "Job:       %s\n", job.ID)
+	fmt.Fprintf(stdout, "Status:    %s\n", job.Status)
+	fmt.Fprintf(stdout, "Command:   %s\n", oneLine(job.Command))
+	fmt.Fprintf(stdout, "Started:   %s\n", job.Start.Format(time.RFC3339))
+	if job.End != nil {
+		fmt.Fprintf(stdout, "Finished:  %s\n", job.End.Format(time.RFC3339))
+	} else {
+		fmt.Fprintln(stdout, "Finished:  -")
+	}
+	fmt.Fprintf(stdout, "Elapsed:   %s\n", jobElapsed(job))
+	fmt.Fprintf(stdout, "Exit code: %s\n", jobExit(job))
+	if job.Signal != "" {
+		fmt.Fprintf(stdout, "Signal:    %s\n", job.Signal)
+	}
+	if job.LogPath != "" {
+		fmt.Fprintf(stdout, "Log:       %s\n", job.LogPath)
+	}
+	return 0
+}
+
+func jobExit(job Job) string {
+	if job.ExitCode == nil {
+		return "-"
+	}
+	return strconv.Itoa(*job.ExitCode)
+}
+
+func jobElapsed(job Job) string {
+	if job.Status == JobStale || (job.End == nil && job.Status != JobRunning) {
+		return "-"
+	}
+	return job.Duration().Round(time.Second).String()
+}
+
+func oneLine(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.ReplaceAll(s, "\t", " ")
+}
+
+func emptyDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }

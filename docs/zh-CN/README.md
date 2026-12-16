@@ -35,3 +35,4 @@ Note: nightly build
 - 推送失败只写 stderr，不改变退出码
 - 运行时零第三方依赖，单二进制；打 `v*` tag 自动发布 6 个平台产物
 - 结构为 `cmd/message` + 根包 `message` + 公开 `notify`，可作为 Go 库引用（见 README「作为库使用」）
+- 每个命令都会在本地登记（`message -ps` / `-status <id>`），`message -d -- cmd` 可脱离终端运行并写入每任务日志

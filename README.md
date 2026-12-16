@@ -18,6 +18,8 @@ The command's output passes straight through to the terminal (stdout/stderr are 
 - Cross-compiled for Linux / macOS / Windows × amd64 / arm64 (a tag triggers GitHub Actions to build the release)
 - A failed delivery only prints to stderr and never changes the command's exit code
 - The layer is importable as a Go library (`message.Execute` / `Report` / `SendAll` / `notify.ParseRobots`), or piece by piece
+- Tracks every command it starts in a local job registry: `message -ps` lists running/finished jobs, `message -status <id>` shows details
+- Background mode: `message -d -- cmd` detaches the command, writes its output to a per-job log, and still sends the same notification
 
 ## Documentation
 
@@ -50,6 +52,9 @@ $ go install github.com/taylor840326/message/cmd/message@latest
 ```console
 message [options] -- <command> [args...]
 message [options] <command> [args...]
+message -d [options] -- <command> [args...]
+message -ps
+message -status <job-id>
 ```
 
 `message` parses its own options, and everything after the first non-option argument (or after `--`) is handed to the child process unchanged. Flags that share a name with `message`'s own options are therefore never swallowed:
@@ -66,6 +71,9 @@ Options:
 | `-quiet` | Do not print successful deliveries |
 | `-timeout 10s` | Timeout for each delivery |
 | `-version` | Print the version and exit |
+| `-d` | Run the command in a detached background worker and return immediately |
+| `-ps` | List jobs started by `message` (foreground and background) |
+| `-status <id>` | Show one job by id (the PID shown by `-ps`) |
 
 ### Environment variables
 
@@ -73,6 +81,7 @@ Options:
 | --- | --- |
 | `MESSAGE_ROBOT` | **Required.** Robot credentials, formats below. When unset the command still runs, nothing is pushed |
 | `MESSAGE_BODY` | Extra note, rendered on the last line; left empty when unset |
+| `MESSAGE_STATE_DIR` | Directory for job records and daemon logs (default `~/.message`) |
 
 `MESSAGE_ROBOT` accepts the following shapes; multiple channels are separated by commas and delivered concurrently:
 
@@ -118,12 +127,41 @@ When the command fails the title becomes `❌ Command failed (exit code N)` and 
 | Command cannot start (missing, not executable) | `127` |
 | `message` usage error | `2` |
 | Delivery failed | Unchanged; only a stderr line |
+| `-d` background job started | `0` (parent returns as soon as the worker is spawned) |
+| `-d` background job failed to spawn | `1` |
+| `-ps` / `-status` failed or unknown job | `1` |
 
 ### Preview before sending
 
 ```console
 $ MESSAGE_ROBOT=wecom:demo MESSAGE_BODY="nightly build" message -dry-run -- sh -c 'echo hi; sleep 1'
 ```
+
+### Background mode and job tracking
+
+Use `-d` to run a non-interactive command in the background; the worker keeps the same options, rendering and delivery, while its stdout/stderr go to a per-job log file:
+
+```console
+$ MESSAGE_ROBOT=wecom:<key>,feishu:<token> message -d -- ./nightly.sh
+message: started in background
+  job: 83142
+  log: /home/me/.message/logs/daemon-1797411588961835000.log
+```
+
+The parent prints the job id (the worker's PID) and log path and exits `0` immediately. The job's exit code and notification result are recorded in the job record and the log, not in the parent's exit code.
+
+Every command started by `message`, foreground or background, is recorded under `~/.message/jobs/` (override with `MESSAGE_STATE_DIR`). Inspect them with:
+
+```console
+$ message -ps
+PID    STATUS     EXIT  ELAPSED  COMMAND             LOG
+83168  completed  0     0s       sh -c 'echo fg'     -
+83142  running    -     1s       ./nightly.sh        /home/me/.message/logs/daemon-1797411588961835000.log
+
+$ message -status 83142
+```
+
+A running record whose process has disappeared is shown as `stale`. Tracking covers only jobs started by `message` (not arbitrary OS processes), and daemon logs are not rotated — remove old files under `<state>/logs/` manually.
 
 ## Using it as a library
 

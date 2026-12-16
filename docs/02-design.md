@@ -66,6 +66,9 @@ message [options] -- <command> [args...]
 | `-quiet` | false | Suppress the "pushed xx" success message |
 | `-timeout` | `10s` | Push timeout per channel |
 | `-version` | false | Print `message <version>` |
+| `-d` | false | Run the command in a detached background worker and return immediately |
+| `-ps` | false | List jobs started by `message` (foreground and background) |
+| `-status` | "" | Show one job by ID (the PID shown by `-ps`) |
 
 ## 4. Executor
 
@@ -174,6 +177,10 @@ print all errors after sorting them as strings
 | `-h` | `0` | `flag.ErrHelp` |
 | Invalid `MESSAGE_ROBOT` | the child's exit code | only prints the error, skips pushing |
 | Push failure | the child's exit code | only prints the error |
+| `-d` background job started | `0` | parent returns right after the worker is spawned |
+| `-d` background job failed to spawn | `1` | error printed to stderr |
+| `-ps` / `-status` success | `0` | table / detail printed |
+| `-ps` / `-status` state read error, or unknown job id | `1` | error printed to stderr |
 
 ## 9. Edge cases
 
@@ -186,6 +193,10 @@ print all errors after sorting them as strings
 | `MESSAGE_BODY` contains newlines | They enter the message as-is (multi-line note), truncated only when beyond 2000 runes |
 | Command name contains spaces | Impossible: argv has already been split by the shell; `JoinCommand` only restores the display |
 | Windows | The signal part degrades (there is no SIGTERM concept), while exit codes and exit capture work as usual; all three platforms share one code base |
+| `-d` command is interactive | stdin is `/dev/null` and stdout/stderr go to the job log, so interactive prompts see EOF and TUIs do not render; use `-d` for non-interactive jobs |
+| `-d` worker logs | Output is appended to a per-job log file and never rotated; remove old files under `<state>/logs/` manually |
+| Job record whose process died | `-ps` / `-status` mark it `stale`; auto-restart and retry are out of scope |
+| `-d` combined with `-ps` / `-status` | `-ps` / `-status` take precedence and print existing jobs; `-d` is ignored |
 
 ## 10. Test strategy
 
@@ -194,7 +205,9 @@ print all errors after sorting them as strings
 - `cmd/message`: only tests the CLI wiring — `-version`, `-h`, no command, unknown option, arguments after `--` belonging to the child, exit-code passthrough, `-dry-run` output of the dual-channel rendering (buffers instead of real stdio, no network);
 - CI runs `gofmt -l` + `go vet` + `go test -race`;
 - end to end: `-dry-run` verifies rendering; real webhooks are for users to test themselves (the repository stores no token);
-- importability: a temporary module `replace`s this repository, then after `go build` calls `Execute/Report/SendAll/notify.ParseRobots` (verifying that `internal/` is gone and the exported surface is sufficient).
+- importability: a temporary module `replace`s this repository, then after `go build` calls `Execute/Report/SendAll/notify.ParseRobots` (verifying that `internal/` is gone and the exported surface is sufficient);
+- job registry: `jobs_test.go` covers save/read/list round trip, invalid ids, missing records, empty state and stale detection (a dead PID from a short-lived `sh`);
+- daemon mode: `cmd/message/main_test.go` builds the binary, runs `-d -dry-run -- sh -c 'echo daemon-hello; sleep 0.3; exit 5'`, asserts the parent returns immediately, the job record ends in `failed` with exit code `5`, the log contains the output and the dry-run payload, and `-ps` / `-status` report the job.
 
 ## 11. Project layout and library extraction
 
@@ -206,10 +219,17 @@ message/
 │   └── message/
 │       ├── main.go        # package main: main() → os.Exit(run(...)), run forwards to message.Main
 │       └── main_test.go   # CLI-level tests (flag/help/--/exit code/dry-run)
-├── message.go             # package message: Version, usageText, Main (CLI orchestration)
+├── message.go             # package message: Version, usageText, Main (CLI orchestration, -d/-ps/-status)
 ├── exec.go                # Result, Execute/ExecuteWith, ExitStatus, Hostname
 ├── shell.go               # JoinCommand, ShellQuote
 ├── send.go                # Report, SendAll, Notify, PrintDryRun
+├── jobs.go                # Job registry: Job, StateDir, SaveJob/ReadJob/ListJobs, stale detection
+├── proc_unix.go           # ProcessAlive via kill(pid, 0)
+├── proc_windows.go        # ProcessAlive via OpenProcess + GetExitCodeProcess
+├── daemon.go              # spawnDaemon, daemon child env markers
+├── daemon_unix.go         # setsid process attribute
+├── daemon_windows.go      # detached process group / hidden window attributes
+├── jobs_test.go           # Job registry unit tests
 ├── notify/                # public notification package: model/rendering/parsing/protocol (was internal/notify)
 │   ├── notify.go
 │   ├── wecom.go
@@ -254,3 +274,31 @@ Dependency direction: `cmd/message` → `message` → `notify`; none of them imp
 - **Docs are English-primary with a mirror**: `docs/` is the English primary and `docs/zh-CN/` mirrors it file by file, each page opening with a `English | [简体中文](zh-CN/...)` language line.
 - **README is English with a language selector**: `README.md` is English and links to the Simplified Chinese `README.zh-CN.md`.
 - **Commits are English**: git commit messages are written in English as well, matching the language of the code they describe.
+
+## 12. Job tracking and background mode (R12/R13)
+
+### 12.1 Job registry
+
+`message` records every command it executes in a local state directory:
+
+- `StateDir()`: `$MESSAGE_STATE_DIR`, or `~/.message` (falling back to `<tmp>/message` when the home directory is unavailable).
+- Records live at `<state>/jobs/<pid>.json`; daemon logs live at `<state>/logs/daemon-<unixnano>.log`.
+- `Job` fields: `id` (child PID as a string), `pid`, `command` (shell-quoted display), `start`, `end` (omitted until finish), `status` (`running` | `completed` | `failed` | `stale`), `exit_code` (pointer, omitted until finish), `signal`, `log_path` (daemon jobs only).
+- Writes are atomic: JSON to a temp file in the same directory, then `rename`; directories are `0700`, files `0600`.
+- Lifecycle: write a `running` record **before** `ExecuteWith`; after `Wait` returns, update it with `end`, `exit_code`, `signal` and `completed`/`failed`; the existing report/push flow then runs unchanged.
+- Liveness: `ProcessAlive(pid)` uses `kill(pid, 0)` on Unix (nil or `EPERM` means alive) and `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess` (`STILL_ACTIVE`) on Windows. `ListJobs` / `-status` mark a `running` record whose process is gone as `stale`.
+- `ListJobs` orders running jobs first, then by `start` descending; `-ps` renders a `text/tabwriter` table with `PID STATUS EXIT ELAPSED COMMAND LOG`; `-status <id>` prints the record fields with RFC 3339 timestamps.
+
+### 12.2 Background mode (`-d`)
+
+- `message -d [options] -- cmd ...` runs the same executable again with the message options rebuilt by `childArgsFor` (`-dry-run`, `-quiet`, `-timeout <d>`, `--`, original argv) and two environment markers: `_MESSAGE_DAEMON=1` and `_MESSAGE_LOG_PATH=<log>`.
+- `spawnDaemon` creates the log file, sets stdin to the null device, points stdout/stderr at the log, starts the child with a detached process attribute (`setsid` on Unix; `CREATE_NEW_PROCESS_GROUP|DETACHED_PROCESS|CREATE_NO_WINDOW` + hidden window on Windows) and returns the child PID as job id. The parent prints the job id and log path and exits `0`; a spawn failure prints `message: cannot start in background: ...` and exits `1`.
+- The worker detects the marker, uses `_MESSAGE_LOG_PATH` as the job's log path, and otherwise follows the exact foreground path: record → execute → record result → render → deliver (or dry-run). The worker's exit code is captured in the job record and job log, and its notification is identical to foreground.
+- `-ps` / `-status` are handled before the daemon branch, so they never spawn a worker.
+
+### 12.3 Trade-offs
+
+- **PID as job id** keeps `-ps` and the log path human-readable with no extra files, at the cost of PID-reuse ambiguity on long-idle records (mitigated by the liveness check, not eliminated);
+- **Re-exec instead of `fork`** keeps the implementation portable (no unsafe fork in a Go runtime) and guarantees the daemon inherits the same binary and option parsing;
+- **Log file, no pipe** means the worker never blocks on a dead terminal and survives the parent exiting, but logs grow without rotation;
+- **State directory override** (`MESSAGE_STATE_DIR`) keeps tests and multiple users isolated from the real home directory.

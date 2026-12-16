@@ -38,12 +38,21 @@ Added in v0.2.0, without changing any semantics of R1–R8:
 | R10 | The repository can be imported by other projects as a Go module, with every capability provided as an exported function | Drop `internal/` (the language forbids external imports); execution, rendering, parsing, pushing and the CLI entry point are all public | `go doc` lists `Execute/ExecuteWith/Report/SendAll/Notify/PrintDryRun/Main/Result`; an external module that `replace`s this repository compiles and calls them |
 | R11 | English-first project: all code comments, runtime log/CLI text, debug output and git commit messages are English by default; README defaults to English with a language switcher and a Simplified Chinese mirror; design docs are published in English with a `docs/zh-CN/` mirror | English default serves the open-source audience; Chinese channel aliases (`企业微信`, `飞书`) are still accepted as input for MESSAGE_ROBOT compatibility | `git grep -n` over `*.go` finds no non-English comment (Chinese channel aliases excepted); `message -h`, `-version`, `-dry-run` and stderr diagnostics are English; commits are English; `README.md` is English and links `README.zh-CN.md`; `docs/zh-CN/` mirrors `docs/` |
 
+### 2.2 Additional requirements: running-job visibility and background mode (this round)
+
+| # | Additional requirement | Interpretation | Acceptance point |
+| --- | --- | --- | --- |
+| R12 | Detect programs that are currently running | Track every command started by `message` (foreground and background) in a local job registry; `message -ps` lists jobs with status/exit/elapsed, `message -status <id>` shows one (job id = child PID) | While a command runs `-ps` shows `running`; after it exits the record shows `completed`/`failed` with the exit code; a record whose PID is gone is reported `stale`; `-ps` / `-status` never start a command |
+| R13 | Background (daemon) mode via `-d`, with the same effect as foreground | `-d` starts a detached worker process running the original command and returns immediately (exit 0); the worker keeps the foreground semantics: same options (`-dry-run`, `-quiet`, `-timeout`, `MESSAGE_BODY`, `MESSAGE_ROBOT`), same rendering, same concurrent delivery, same job record; its stdout/stderr go to a per-job log file under the state directory | `message -d -- cmd` returns immediately and prints the job id + log path; the log contains the command output and the notification payload; the job record ends in `failed` with the command's exit code when the command fails; `message -ps` shows the daemon job |
+
 Constraints:
 
 - **Behaviour semantics are unchanged**: CLI options, environment variables, the three renderings, exit-code mapping and push semantics are the same as v0.1.0; the layering is a move, not a rewrite. The user-visible wording is now English (R11), the only intentional change in this round.
 - **Bump the minor version and publish v0.2.0**: the structural change alters the project layout and the exported surface (new referencable API), so per R7 tag `v0.2.0` and run the Release once; `Version` is still injected via `-ldflags`, defaulting to `dev`.
 - **Language policy**: comments, logs, CLI text, debug output and commit messages are English from now on; the only remaining Chinese in code is the `MESSAGE_ROBOT` channel aliases (`企业微信`, `飞书`), kept so existing credentials keep working.
 - **Re-cut of v0.2.0**: the v0.2.0 tag/Release is regenerated so that the English-first + documentation changes ship inside v0.2.0 (the previously published v0.2.0 Release is deleted and re-published from the new commit).
+- **Scope of job tracking (R12)**: only commands started by `message` are tracked — this is a job registry, not a general-purpose process scanner; the record uses the child PID as id, so PID reuse can at worst mislabel a job's liveness (never hide an unrelated process).
+- **Background mode is a thin wrapper (R13)**: `-d` only detaches the process (setsid on Unix, detached process group on Windows); it adds no scheduling, queueing, retries, auto-restart or log rotation. Job records and daemon logs live under `MESSAGE_STATE_DIR` (default `~/.message`) and can be removed manually.
 
 ## 3. Implicit requirements (not written by the user, but a wrapper must have them)
 
@@ -63,8 +72,8 @@ These are the behavioural contracts of `time`-style tools; skipping them means b
 
 Explicitly out of scope, so that the thin shim does not grow into a platform:
 
-- **No task scheduler**: no queueing, no retries, no daemon, no persisted task state;
-- **No log collection**: nothing written to disk, command output is not uploaded (the Feishu text fallback does not carry the output either);
+- **No task scheduler**: no queueing, no retries, no auto-restart, no dependency graph; `-d` starts one background job and records it, nothing more;
+- **No general-purpose process scanner / no log collection or upload**: job tracking covers only commands started by `message`; daemon output is written to a local per-job log file (never uploaded), and those logs are not rotated (the Feishu text fallback still does not carry command output);
 - **No multi-level notification strategy** (one message at the end only; no different groups for success vs failure);
 - **No Feishu signature verification** (robots must have "signature verification" disabled, see README);
 - **Does not take over shell semantics**: pipes, redirections and globs are not parsed — that is the shell's job, and `message` only receives the already-expanded argv.

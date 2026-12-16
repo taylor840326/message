@@ -41,6 +41,13 @@ message/
 ├── exec.go                      # Result、Execute/ExecuteWith、ExitStatus、Hostname
 ├── shell.go                     # JoinCommand、ShellQuote
 ├── send.go                      # Report、SendAll、Notify、PrintDryRun
+├── jobs.go                      # 任务登记表（StateDir、SaveJob/ReadJob/ListJobs、stale 检测）
+├── proc_unix.go                 # ProcessAlive：kill(pid, 0)
+├── proc_windows.go              # ProcessAlive：OpenProcess + GetExitCodeProcess
+├── daemon.go                    # spawnDaemon、后台子进程环境标记
+├── daemon_unix.go               # setsid 属性
+├── daemon_windows.go            # detached 进程组 / 隐藏窗口属性
+├── jobs_test.go                 # 任务登记表单测
 ├── shell_test.go                # JoinCommand/ShellQuote 单测
 ├── exec_test.go                 # 执行器：退出码、启动失败、空 argv
 ├── send_test.go                 # Report 映射、SendAll 下标对齐、dry-run 渲染
@@ -102,6 +109,30 @@ type Message struct {               // 一次命令执行的完整结果
 - `Endpoint.Key` 两种形态（裸 key / 完整 URL）由 `webhookURL()` 归一，上层无需区分；
 - `Message` 是不可变的 DTO：`Send` 只读，三种渲染方法都由它派生，保证「企业微信/飞书/dry-run 看到的是同一份事实」。
 
+任务登记表（根包）：
+
+```go
+type Job struct {
+	ID       string     `json:"id"`        // 子进程 PID 的十进制字符串
+	PID      int        `json:"pid"`
+	Command  string     `json:"command"`
+	Start    time.Time  `json:"start"`
+	End      *time.Time `json:"end,omitempty"`
+	Status   string     `json:"status"`    // running | completed | failed | stale
+	ExitCode *int       `json:"exit_code,omitempty"`
+	Signal   string     `json:"signal,omitempty"`
+	LogPath  string     `json:"log_path,omitempty"`
+}
+func (j Job) Duration() time.Duration
+func StateDir() string
+func SaveJob(j Job) error
+func ReadJob(id string) (Job, error)
+func ListJobs() ([]Job, error)
+func ProcessAlive(pid int) bool
+```
+
+状态布局：`<StateDir>/jobs/<pid>.json`（原子 rename，目录 `0700`、文件 `0600`）与后台任务的 `<StateDir>/logs/daemon-<unixnano>.log`。`StateDir` 为 `$MESSAGE_STATE_DIR` 或 `~/.message`。
+
 ## 4. 关键时序
 
 ### 4.1 正常执行
@@ -128,6 +159,33 @@ message ── Send ──► 404/timeout ──► 收集错误 ──► stder
 
 推送链路对退出码**没有任何写权限**：`SendAll` 只把错误返回到下标对齐的切片里，`Main` 打印后仍然 `return res.ExitCode`。
 
+### 4.3 后台执行（`-d`）
+
+```
+shell            message（父进程）        worker（同一个二进制）         job log
+  │ message -d -- cmd   │
+  ├────────────────────►│ spawnDaemon
+                        ├──── 以 _MESSAGE_DAEMON=1 重新 exec 自身 ──────────────►│
+                        │     _MESSAGE_LOG_PATH=<log>、setsid/detached
+                        │     stdin=/dev/null，stdout/stderr → log
+  │◄─ job id + log path ┤                       │ 写 Job{running}
+                        │                       ├ ExecuteWith(cmd) ──► 子命令
+                        │                       │ 更新 Job{completed/failed}
+                        │                       ├ Report / SendAll / dry-run
+  │◄─ exit 0 ───────────┤                       │◄──── exit code ───────────┤
+                        │                       │（worker 退出）
+```
+
+`-d` 模式下父进程不执行命令，只启动 worker 后退出 `0`；worker 的任务记录与日志才是持久结果。
+
+### 4.4 前台任务记录
+
+```
+message（前台）：写 Job{running} → ExecuteWith → 更新 Job{completed|failed} → Report → SendAll → 以子命令退出码退出
+```
+
+任务登记失败（记录写不进去）只打印到 stderr，不阻塞命令执行，也不改变其退出码。
+
 ## 5. 错误模型
 
 | 层 | 错误来源 | 处理方式 | 对用户可见性 |
@@ -138,6 +196,8 @@ message ── Send ──► 404/timeout ──► 收集错误 ──► stder
 | 配置层 | `MESSAGE_ROBOT` 非法 | 打印后跳过推送，退出码不变 | stderr |
 | 传输层 | HTTP 非 200 / 业务 errcode / 超时 | 聚合并排序打印，退出码不变 | stderr |
 | 渲染层 | JSON 编码失败 | 基本不可能（纯结构体）；失败计入该渠道错误 | stderr |
+| 任务登记层 | 状态目录不可写 / 记录写入失败 | 打印到 stderr，命令继续执行；`-ps`/`-status` 返回 `1` | stderr |
+| 后台层 | `-d` 启动 worker 失败 | 打印 `message: cannot start in background: ...`，退出 `1` | stderr |
 
 原则：**错误只降级，不升级**——任何一层出错都不会改变「被包装命令」的语义。
 
@@ -149,6 +209,7 @@ message ── Send ──► 404/timeout ──► 收集错误 ──► stder
 | GitHub Actions 凭证 | workflow 被滥用改写发布 | `ci.yml` 只读权限；`release.yml` 只给 `contents: write`，且仅 tag 触发 |
 | 供应链 | 依赖投毒 | 运行时零第三方依赖；CI 只使用官方 action（`actions/*`）与 `softprops/action-gh-release` |
 | 误发到错误机器人 | 裸 token 被猜成另一渠道 | 解析器拒绝无渠道前缀的 token（设计 D9） |
+| 任务记录与后台日志 | 命令行、输出与通知内容落盘 | 状态目录 `0700`、文件 `0600`；token 只存在于 `MESSAGE_ROBOT`，不会写入任务记录或日志（dry-run 渲染的内容本身不含 token） |
 
 ## 7. 构建与发布架构
 
@@ -190,6 +251,8 @@ message ── Send ──► 404/timeout ──► 收集错误 ──► stder
 新增消息字段：在 `Message` 加字段 → `fields()` 插入位置 → 三种渲染自动生效 → 补渲染单测。**不要**在 `wecom.go`/`feishu.go` 里各自拼字段，否则三种渲染会漂移。
 
 新增 CLI 选项：`message.Main` 里 `fs.Bool/Duration`（`cmd/message` 只接线，不放 flag），注意保持「解析到第一个非选项参数即停止」的行为（设计 D11）。
+
+新增任务字段：在 `jobs.go` 的 `Job` 加字段，并（若需在 `-status` 展示）同步 `message.go` 的格式化输出；`-ps` 保持固定表头。平台相关进程/后台原语放在带 build tag 的 `proc_<os>.go` / `daemon_<os>.go`，新增平台需要实现 `ProcessAlive` 与 `daemonSysProcAttr`。
 
 ## 9. 验证记录
 
@@ -237,3 +300,13 @@ message ── Send ──► 404/timeout ──► 收集错误 ──► stder
 | 产物完整性 | `gh release download v0.2.0 --repo taylor840326/message` 后 `shasum -a 256 -c checksums.txt` | 6 个文件全部 `OK` |
 | 版本注入 | 发布二进制 `-version` | `message v0.2.0` |
 | 英文输出 | 发布二进制 `-dry-run` / `-h`；`-- sh -c 'exit 7'` | 全英文渲染（双渠道）；退出码 `7` |
+
+### 9.5 任务跟踪与后台模式（本地验证，尚未发布）
+
+| 检查项 | 命令 | 结果 |
+| --- | --- | --- |
+| 格式 / 静态检查 / 单测 | `make check` | 3 个包全部通过（含新增 `jobs_test.go` 与后台 CLI 测试） |
+| 交叉编译 | `GOOS=linux GOARCH=amd64 go build ./...` / `GOOS=windows GOARCH=amd64 go build ./...` | 通过（Unix 与 Windows 进程/后台实现均能编译） |
+| 前台任务记录 | `MESSAGE_STATE_DIR=<tmp> message -dry-run -quiet -- sh -c 'echo fg'` 后执行 `-ps` | `completed`、退出码 0、记录命令行、日志 `-` |
+| 后台模式 | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo MESSAGE_BODY=demo message -d -dry-run -- sh -c 'echo hi-from-daemon; sleep 2; exit 3'` | 父进程立即返回并打印任务 id + 日志路径；`-ps` 立即显示 `running`，2 秒后显示 `failed`/`3`/`2s`；日志包含命令输出与完整英文 dry-run 渲染；`-status` 结束时显示 failed/退出码 3/结束时间 |
+| stale 检测 | 单测 `TestListJobsMarksStale`（用 `sh -c exit 0` 取得的死 PID） | 记录变为 `stale`，`Duration()` 为 0 |
