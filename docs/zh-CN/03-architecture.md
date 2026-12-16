@@ -446,3 +446,13 @@ worker 收到 SIGTERM → 信号转发器转发给子进程 → WaitStatus
 | 交叉编译 | `GOOS=linux go build ./...` / `GOOS=windows go build ./...` | 通过 |
 | 终止运行中后台任务 | `TestKillDaemon`：`message -d -dry-run -- sh -c 'echo kill-me; sleep 30; echo should-not-finish'`，等日志出现 `kill-me` 后 `message -kill <job>` | 打印 `message: sent termination signal to job <job>`；记录最终 `failed`、signal `terminated`、退出码 `143`；worker 退出，命令未继续执行 |
 | 拒绝情况 | `-kill 999999` / `-kill <已完成 id>` / `-kill <前台 id>` / `-kill 123 -d` / `-kill 123 -- echo hi` | 未知/非运行中/前台退出 `1` 并明确报错；参数冲突退出 `2` |
+
+### 9.14 v0.7.0（发布验证）
+
+| 检查项 | 命令 / 运行 | 结果 |
+| --- | --- | --- |
+| CI | push main `02750b0` 触发 run `49778919936` | success |
+| Release | push tag `v0.7.0` 触发 run `49778929051` | success，6 个产物 + `checksums.txt` |
+| 产物校验 | `gh release download v0.7.0 --repo taylor840326/message` 后 `shasum -a 256 -c checksums.txt` | 6 个文件全 `OK` |
+| 版本注入 | `./message-v0.7.0-darwin-arm64 -version` | `message v0.7.0` |
+| `-kill` 冒烟 | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo ./message-v0.7.0-darwin-arm64 -d -dry-run -- sh -c 'echo kill-smoke; sleep 20; echo after'` 后 `-kill <job>` | 打印 `message: sent termination signal to job <job>`；`-status` 显示 `failed`、退出码 `143`、signal `terminated`；`-kill 999999` 打印 `not found` 并退出 `1` |

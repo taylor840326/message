@@ -452,3 +452,13 @@ The same English-first policy applies here: new code comments and user-visible s
 | Cross-compile | `GOOS=linux go build ./...` / `GOOS=windows go build ./...` | pass |
 | Kill a running background job | `TestKillDaemon`: `message -d -dry-run -- sh -c 'echo kill-me; sleep 30; echo should-not-finish'`, wait for `kill-me`, then `message -kill <job>` | prints `message: sent termination signal to job <job>`, record ends `failed` with signal `terminated` and exit code `143`, worker exits, command does not continue |
 | Rejections | `-kill 999999` / `-kill <completed id>` / `-kill <foreground id>` / `-kill 123 -d` / `-kill 123 -- echo hi` | exit `1` with explicit error for unknown/non-running/foreground, exit `2` for flag conflicts |
+
+### 9.14 v0.7.0 (release verification)
+
+| Check | Command / run | Result |
+| --- | --- | --- |
+| CI | push main `02750b0` triggered run `49778919936` | success |
+| Release | push tag `v0.7.0` triggered run `49778929051` | success, 6 artifacts + `checksums.txt` |
+| Asset checksums | `gh release download v0.7.0 --repo taylor840326/message` then `shasum -a 256 -c checksums.txt` | all 6 files `OK` |
+| Version injection | `./message-v0.7.0-darwin-arm64 -version` | `message v0.7.0` |
+| Kill smoke | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo ./message-v0.7.0-darwin-arm64 -d -dry-run -- sh -c 'echo kill-smoke; sleep 20; echo after'` then `-kill <job>` | prints `message: sent termination signal to job <job>`; `-status` shows `failed`, exit code `143`, signal `terminated`; `-kill 999999` prints `not found` and exits `1` |
