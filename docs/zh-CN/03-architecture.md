@@ -384,3 +384,14 @@ message -file path            notify.SendFiles                    webhook
 | dry-run（仅不支持渠道） | `MESSAGE_ROBOT='feishu:tok,dingtalk:tok:sec,slack:https://hooks.slack.com/services/T/B/S' message -dry-run -file report.txt` | 三个渠道均跳过并给出原因，退出 `1` |
 | 参数冲突 | `-file report.txt -d -- true` / `-file report.txt -ps` | 打印 `message: -file cannot be combined with -d, -ps or -status`，退出 `2` |
 | 文件缺失/目录 | `-file /tmp/no-such-file` / `-file /tmp` | stderr 明确报错，退出 `1` |
+
+### 9.10 v0.5.0（文件发送 `-file`）
+
+| 检查项 | 命令 / 运行 | 结果 |
+| --- | --- | --- |
+| CI | push main `d14919a` 触发 run `49764110311` | success |
+| Release | push tag `v0.5.0` 触发 run `49764102909` | success，6 个产物 + `checksums.txt` |
+| 产物校验 | `gh release download v0.5.0 --repo taylor840326/message` 后 `shasum -a 256 -c checksums.txt` | 6 个文件全 `OK` |
+| 版本注入 | `./message-v0.5.0-darwin-arm64 -version` | `message v0.5.0` |
+| 文件 dry-run | `MESSAGE_ROBOT='wecom:demo,feishu:tok,dingtalk:tok:sec,slack:https://hooks.slack.com/services/T/B/S,discord:https://discord.com/api/webhooks/1/T' ./message-v0.5.0-darwin-arm64 -dry-run -file report.txt` | 企业微信/Discord 显示 `File: report.txt` + `Size: 6 bytes`；其余显示 `(unsupported)` 与原因；退出 `0`；未打印 secret |
+| 仅不支持渠道 | `MESSAGE_ROBOT='feishu:tok' ./message-v0.5.0-darwin-arm64 -dry-run -file report.txt` | 跳过并给出原因，退出 `1` |

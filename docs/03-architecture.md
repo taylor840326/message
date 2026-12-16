@@ -390,3 +390,14 @@ The same English-first policy applies here: new code comments and user-visible s
 | Dry-run (unsupported only) | `MESSAGE_ROBOT='feishu:tok,dingtalk:tok:sec,slack:https://hooks.slack.com/services/T/B/S' message -dry-run -file report.txt` | all three skipped with reasons, exit `1` |
 | Flag conflicts | `-file report.txt -d -- true` / `-file report.txt -ps` | `message: -file cannot be combined with -d, -ps or -status`, exit `2` |
 | Missing file / directory | `-file /tmp/no-such-file` / `-file /tmp` | explicit error on stderr, exit `1` |
+
+### 9.10 v0.5.0 (file sending, `-file`)
+
+| Check | Command / run | Result |
+| --- | --- | --- |
+| CI | push main `d14919a` triggered run `49764110311` | success |
+| Release | push tag `v0.5.0` triggered run `49764102909` | success, 6 artifacts + `checksums.txt` |
+| Asset checksums | `gh release download v0.5.0 --repo taylor840326/message` then `shasum -a 256 -c checksums.txt` | all 6 files `OK` |
+| Version injection | `./message-v0.5.0-darwin-arm64 -version` | `message v0.5.0` |
+| File dry-run | `MESSAGE_ROBOT='wecom:demo,feishu:tok,dingtalk:tok:sec,slack:https://hooks.slack.com/services/T/B/S,discord:https://discord.com/api/webhooks/1/T' ./message-v0.5.0-darwin-arm64 -dry-run -file report.txt` | WeCom/Discord show `File: report.txt` + `Size: 6 bytes`; others show `(unsupported)` with reason; exit `0`; no secret printed |
+| Unsupported-only | `MESSAGE_ROBOT='feishu:tok' ./message-v0.5.0-darwin-arm64 -dry-run -file report.txt` | skipped with reason, exit `1` |
