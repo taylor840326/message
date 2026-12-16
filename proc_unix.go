@@ -20,3 +20,19 @@ func ProcessAlive(pid int) bool {
 	}
 	return errors.Is(err, syscall.EPERM)
 }
+
+// terminateJob sends SIGTERM to the whole process group of a background job.
+// Background workers are session leaders (Setsid), so their PID is also their
+// process-group ID; signalling the group stops the wrapped command and any
+// grandchildren together, avoiding orphans. The worker still receives SIGTERM
+// and reports the interrupted result normally.
+func terminateJob(pid int) error {
+	if pid <= 0 {
+		return syscall.EINVAL
+	}
+	err := syscall.Kill(-pid, syscall.SIGTERM)
+	if errors.Is(err, syscall.ESRCH) {
+		return syscall.Kill(pid, syscall.SIGTERM)
+	}
+	return err
+}

@@ -2,7 +2,11 @@
 
 package message
 
-import "syscall"
+import (
+	"os/exec"
+	"strconv"
+	"syscall"
+)
 
 // ProcessAlive reports whether a process with the given PID exists and is
 // still running. On Windows it opens the process with the minimal query right
@@ -25,4 +29,17 @@ func ProcessAlive(pid int) bool {
 		return false
 	}
 	return code == stillActive
+}
+
+// terminateJob force-terminates a background job and its child processes on
+// Windows using the system taskkill utility (Process groups do not provide a
+// reliable SIGTERM equivalent for detached console processes).
+func terminateJob(pid int) error {
+	if pid <= 0 {
+		return syscall.EINVAL
+	}
+	if err := exec.Command("taskkill", "/PID", strconv.Itoa(pid), "/T", "/F").Run(); err != nil {
+		return err
+	}
+	return nil
 }

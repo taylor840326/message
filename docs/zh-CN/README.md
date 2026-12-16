@@ -36,5 +36,5 @@ Note: nightly build
 - 支持渠道：企业微信、飞书、钉钉（可选加签）、Slack、Discord——全部为纯出站 HTTP POST 通知，零第三方依赖
 - 运行时零第三方依赖，单二进制；打 `v*` tag 自动发布 6 个平台产物
 - 结构为 `cmd/message` + 根包 `message` + 公开 `notify`，可作为 Go 库引用（见 README「作为库使用」）
-- 每个命令都会在本地登记（`message -ps` / `-status <id>`），`message -d -- cmd` 可脱离终端运行并写入每任务日志
+- 每个命令都会在本地登记（`message -ps` / `-status <id>`），`message -d -- cmd` 可脱离终端运行并写入每任务日志；`message -kill <id>` 可终止运行中的后台任务
 - `message -file <path>` 可直接把本地文件发送到已配置的机器人（企业微信、Discord 支持 Webhook 文件上传，其余渠道跳过并打印明确错误）

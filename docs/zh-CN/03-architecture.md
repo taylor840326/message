@@ -42,8 +42,8 @@ message/
 ├── shell.go                     # JoinCommand、ShellQuote
 ├── send.go                      # Report、SendAll、SendFiles、Notify、PrintDryRun、PrintFileDryRun
 ├── jobs.go                      # 任务登记表（StateDir、SaveJob/ReadJob/ListJobs、stale 检测）
-├── proc_unix.go                 # ProcessAlive：kill(pid, 0)
-├── proc_windows.go              # ProcessAlive：OpenProcess + GetExitCodeProcess
+├── proc_unix.go                 # ProcessAlive：kill(pid, 0)；terminateJob：向进程组发 SIGTERM
+├── proc_windows.go              # ProcessAlive：OpenProcess + GetExitCodeProcess；terminateJob：taskkill /T /F
 ├── daemon.go                    # spawnDaemon、后台子进程环境标记
 ├── daemon_unix.go               # setsid 属性
 ├── daemon_windows.go            # detached 进程组 / 隐藏窗口属性
@@ -221,6 +221,21 @@ message -file path            notify.SendFiles                    webhook
 
 `-file` 是互斥模式，在 `-ps`/`-status` 之前处理：不启动命令、不写任务记录。仅当至少一个支持渠道发送成功且无支持渠道失败时退出 `0`；仅配置了不支持渠道时退出 `1`，并为每个渠道打印跳过原因。
 
+### 4.6 终止后台任务（`-kill`）
+
+```
+message -kill ID   → ReadJob + refreshJob
+                     ├ 未知 → 退出 1
+                     ├ 状态非 running 或无 LogPath（前台任务）→ 退出 1
+                     └ terminateJob(pid)：Unix kill(-pid, SIGTERM) [ESRCH → kill(pid, SIGTERM)]
+                                          Windows taskkill /PID pid /T /F
+                         → 打印已发送提示，退出 0（不等待）
+worker 收到 SIGTERM → 信号转发器转发给子进程 → WaitStatus
+                         → recordJobResult（failed、signal、128+signal）→ Report → SendAll
+```
+
+`-kill` 不执行命令，在 `-file` 之后检查（`-file` 会将其视为冲突参数拒绝）。发信号是异步的：成功仅表示信号已发出，不表示任务已经结束。拒绝情况退出 `1`；参数冲突与位置参数退出 `2`。
+
 ## 5. 错误模型
 
 | 层 | 错误来源 | 处理方式 | 对用户可见性 |
@@ -235,6 +250,7 @@ message -file path            notify.SendFiles                    webhook
 | 后台层 | `-d` 启动 worker 失败 | 打印 `message: cannot start in background: ...`，退出 `1` | stderr |
 | 文件层 | 路径不存在/为目录/未设置 `MESSAGE_ROBOT`/`-file` 参数冲突 | 明确报错退出 `1`（参数冲突退出 `2`）；不支持渠道跳过并给出原因 | stderr |
 | 文件上传层 | 上传 HTTP/errcode 错误、企业微信超 20 MiB、渠道不支持 | 逐渠道错误/跳过打印；支持渠道失败或没有任何支持渠道时退出 `1` | stderr |
+| 任务终止层 | 未知 id / 非运行中或前台任务 / 发信号失败 | 打印明确错误并退出 `1`；参数冲突退出 `2` | stderr |
 
 原则：**错误只降级，不升级**——任何一层出错都不会改变「被包装命令」的语义。
 
@@ -291,7 +307,7 @@ message -file path            notify.SendFiles                    webhook
 
 新增 CLI 选项：`message.Main` 里 `fs.Bool/Duration`（`cmd/message` 只接线，不放 flag），注意保持「解析到第一个非选项参数即停止」的行为（设计 D11）。
 
-新增任务字段：在 `jobs.go` 的 `Job` 加字段，并（若需在 `-status` 展示）同步 `message.go` 的格式化输出；`-ps` 保持固定表头。平台相关进程/后台原语放在带 build tag 的 `proc_<os>.go` / `daemon_<os>.go`，新增平台需要实现 `ProcessAlive` 与 `daemonSysProcAttr`。
+新增任务字段：在 `jobs.go` 的 `Job` 加字段，并（若需在 `-status` 展示）同步 `message.go` 的格式化输出；`-ps` 保持固定表头。平台相关进程/后台原语放在带 build tag 的 `proc_<os>.go` / `daemon_<os>.go`，新增平台需要实现 `ProcessAlive`、`terminateJob` 与 `daemonSysProcAttr`。`-kill` 依赖平台 `terminateJob(pid)` 原语。
 
 新增渠道的 @ 提醒支持：在 `notify.go` 的 `normalizeMentionTarget` 扩展其目标格式；在对应 `send<X>` payload 中渲染提醒（飞书/钉钉前置或内联；Slack/Discord 按需加 content 与 allowed_mentions）；并在 `notify/mentions_test.go` 补该渠道 case。
 
@@ -421,3 +437,12 @@ message -file path            notify.SendFiles                    webhook
 | 产物校验 | `gh release download v0.6.0 --repo taylor840326/message` 后 `shasum -a 256 -c checksums.txt` | 6 个文件全 `OK` |
 | 版本注入 | `./message-v0.6.0-darwin-arm64 -version` | `message v0.6.0` |
 | 提醒 dry-run 冒烟 | `MESSAGE_ROBOT='wecom@alice:key,feishu:tok,dingtalk@13800138000:tok:sec,slack@U012AB3CD:https://hooks.slack.com/services/T/B/S,discord@123456789012345678:https://discord.com/api/webhooks/1/T' ./message-v0.6.0-darwin-arm64 -dry-run -- sh -c 'echo release-check; exit 7'` | 4 个配置提醒的渠道打印 `mentions:` 行，企业微信显示提醒预览，未打印 secret，退出码 `7` |
+
+### 9.13 `-kill` 终止后台任务（v0.7.0 发布前本地验证）
+
+| 检查项 | 命令 / 运行 | 结果 |
+| --- | --- | --- |
+| 格式 / vet / 单测 / race | `go test ./... && go vet ./... && go test -race ./... && gofmt -l .` | 3 个包全通过，含新增 `-kill` CLI 测试与 `TestKillDaemon` |
+| 交叉编译 | `GOOS=linux go build ./...` / `GOOS=windows go build ./...` | 通过 |
+| 终止运行中后台任务 | `TestKillDaemon`：`message -d -dry-run -- sh -c 'echo kill-me; sleep 30; echo should-not-finish'`，等日志出现 `kill-me` 后 `message -kill <job>` | 打印 `message: sent termination signal to job <job>`；记录最终 `failed`、signal `terminated`、退出码 `143`；worker 退出，命令未继续执行 |
+| 拒绝情况 | `-kill 999999` / `-kill <已完成 id>` / `-kill <前台 id>` / `-kill 123 -d` / `-kill 123 -- echo hi` | 未知/非运行中/前台退出 `1` 并明确报错；参数冲突退出 `2` |

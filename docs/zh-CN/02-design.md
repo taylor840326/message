@@ -70,6 +70,7 @@ message [选项] -file <路径>
 | `-d` | false | 在脱离终端的后台 worker 中运行命令并立即返回 |
 | `-ps` | false | 列出 `message` 启动的任务（前台与后台） |
 | `-status` | "" | 查看单个任务（id 为 `-ps` 显示的 PID） |
+| `-kill` | "" | 向 `-d` 启动的运行中后台任务及其进程组发送 SIGTERM；拒绝前台/已结束/未知任务 |
 | `-file` | "" | 把本地文件上传到已配置的机器人后退出；不能与 `-d`/`-ps`/`-status` 或命令参数同用 |
 
 ## 4. 执行器
@@ -197,10 +198,13 @@ for i, ep := range endpoints:
 | `-d` 后台任务启动失败 | `1` | 错误打印到 stderr |
 | `-ps` / `-status` 成功 | `0` | 打印表格 / 详情 |
 | `-ps` / `-status` 读取状态失败或任务不存在 | `1` | 错误打印到 stderr |
+| `-kill` 成功（已发信号） | `0` | 打印 `message: sent termination signal to job <id>` |
+| `-kill` 未知 id、非运行中任务、前台任务或终止失败 | `1` | stderr 打印明确错误 |
+| `-kill` 与 `-d`/`-ps`/`-status`/`-file` 或命令参数同用 | `2` | usage 错误打印到 stderr |
 | `-file` 发送成功（至少一个支持渠道成功且无支持渠道失败） | `0` | `sendFileCommand` |
 | `-file` 发送失败（支持渠道失败，或没有任何已配置渠道支持文件） | `1` | 错误打印到 stderr |
 | `-file` 文件不存在/为目录/未设置 `MESSAGE_ROBOT` | `1` | 错误打印到 stderr |
-| `-file` 与 `-d`/`-ps`/`-status` 或命令参数同用 | `2` | usage 错误打印到 stderr |
+| `-file` 与 `-d`/`-ps`/`-status`/`-kill` 或命令参数同用 | `2` | usage 错误打印到 stderr |
 
 ## 9. 边界情况
 
@@ -217,7 +221,10 @@ for i, ep := range endpoints:
 | `-d` 后台日志 | 输出持续追加到每任务日志文件，不做轮转；需要时手动清理 `<state>/logs/` 下的旧文件 |
 | 进程已消失的任务记录 | `-ps` / `-status` 将其标记为 `stale`；不提供自动重启与重试 |
 | `-d` 与 `-ps` / `-status` 同时出现 | `-ps` / `-status` 优先并打印已有任务，`-d` 被忽略 |
-| `-file` 与 `-d` / `-ps` / `-status` / 命令参数同用 | 明确报错并退出 `2`（文件模式互斥，不能执行命令） |
+| `-file` 与 `-d` / `-ps` / `-status` / `-kill` / 命令参数同用 | 明确报错并退出 `2`（文件模式互斥，不能执行命令） |
+| `-kill` 作用于前台任务 | 拒绝：`message: job <id> is a foreground job; -kill only stops background jobs started with -d`，退出 `1` |
+| `-kill` 作用于已结束或 stale 任务 | 拒绝：`message: job <id> is not running (status: <status>)`，退出 `1` |
+| `-kill` 作用于未知任务 | `message: job <id> not found`，退出 `1` |
 | `-file` 路径不存在或为目录 | stderr 报错并退出 `1`；不产生网络请求 |
 | `-file` 配置了不支持渠道 | 飞书/钉钉/Slack 打印 `message: file delivery skipped <Channel>(<redacted>): ... not supported`，不发请求、不计入成功；混合配置中只要支持渠道成功仍算成功 |
 | `-file` 企业微信文件超过 20 MiB | 上传前拒绝并给出 20 MiB 上限错误；视为该支持渠道失败 |
@@ -231,6 +238,7 @@ for i, ep := range endpoints:
 - CI 跑 `gofmt -l` + `go vet` + `go test -race`；
 - 端到端：`-dry-run` 验证渲染；真实 webhook 由使用者自测（仓库不保存任何 token）；
 - 可引用性：临时模块 `replace` 到本仓库，`go build` 后调用 `Execute/Report/SendAll/notify.ParseRobots`（验证 `internal/` 已消失、导出面够用）；
+- 终止任务：`cmd/message/main_test.go` 构建二进制后启动 `-d -dry-run -- sh -c 'echo kill-me; sleep 30; echo should-not-finish'`，等日志出现 `kill-me` 后执行 `-kill <id>`，断言打印 `message: sent termination signal to job <id>`、记录最终 `failed` 且 signal 为 `terminated`、退出码 `143`、worker 进程消失、日志在终止后无新输出；
 - 任务登记表：`jobs_test.go` 覆盖保存/读取/列出往返、非法 id、记录不存在、空状态与 stale 检测（用短命 `sh` 取得死 PID）；
 - 后台模式：`cmd/message/main_test.go` 构建二进制后执行 `-d -dry-run -- sh -c 'echo daemon-hello; sleep 0.3; exit 5'`，断言父进程立即返回、任务记录最终为 `failed` 且退出码 `5`、日志包含命令输出与 dry-run 内容，且 `-ps` / `-status` 能查到该任务。
 - 文件上传：`notify/file_test.go` 覆盖支持矩阵（企业微信/Discord 支持，飞书/钉钉/Slack 不支持）、企业微信 multipart `upload_media` + `msgtype=file` 流程、上传 `errcode` 错误、20 MiB 上传前拒绝、Discord multipart `payload_json`/`files[0]` 与错误 JSON、路径缺失/目录校验；`send_test.go` 覆盖 `SendFiles` 下标对齐与 `PrintFileDryRun`；`cmd/message/main_test.go` 覆盖 `-file -dry-run`、仅不支持渠道时失败、`httptest` 下企业微信+Slack 混合发送、文件缺失/目录与非法参数组合。
@@ -245,13 +253,13 @@ message/
 │   └── message/
 │       ├── main.go        # package main：main() → os.Exit(run(...))，run 转发给 message.Main
 │       └── main_test.go   # CLI 级测试（flag/help/--/退出码/dry-run）
-├── message.go             # package message：Version、usageText、Main（CLI 编排、-d/-ps/-status）
+├── message.go             # package message：Version、usageText、Main（CLI 编排、-d/-ps/-status/-kill）
 ├── exec.go                # Result、Execute/ExecuteWith、ExitStatus、Hostname
 ├── shell.go               # JoinCommand、ShellQuote
 ├── send.go                # Report、SendAll、SendFiles、Notify、PrintDryRun、PrintFileDryRun
 ├── jobs.go                # 任务登记表：Job、StateDir、SaveJob/ReadJob/ListJobs、stale 检测
-├── proc_unix.go           # ProcessAlive：kill(pid, 0)
-├── proc_windows.go        # ProcessAlive：OpenProcess + GetExitCodeProcess
+├── proc_unix.go           # ProcessAlive：kill(pid, 0)；terminateJob：向进程组发 SIGTERM
+├── proc_windows.go        # ProcessAlive：OpenProcess + GetExitCodeProcess；terminateJob：taskkill /T /F
 ├── daemon.go              # spawnDaemon、后台子进程环境标记
 ├── daemon_unix.go         # setsid 进程属性
 ├── daemon_windows.go      # detached 进程组 / 隐藏窗口属性
@@ -337,6 +345,14 @@ message/
 - **重新执行自身而非 `fork`**：保持可移植（Go 运行时不做不安全 fork），并保证后台进程继承同一二进制与相同参数解析；
 - **日志文件而非管道**：worker 不会因终端消失而阻塞，也不依赖父进程存活，但日志会持续增长、不轮转；
 - **状态目录可覆盖**（`MESSAGE_STATE_DIR`）：让测试和多用户彼此的记录与真实 home 目录隔离。
+
+### 12.4 终止后台任务（`-kill`，R17）
+
+`message -kill <id>` 读取任务记录、刷新 stale 状态，只接受 `running` 且 `LogPath` 非空（即 `-d` 启动）的任务。随后调用 `terminateJob(job.PID)` 并立即打印 `message: sent termination signal to job <id>`，不等待任务结束：
+
+- **Unix**：`syscall.Kill(-pid, syscall.SIGTERM)` 向整个进程组发信号（后台 worker 通过 `setsid` 成为会话首进程），`ESRCH` 时回退 `kill(pid, SIGTERM)`。被包装的命令及其子进程一起停止，避免孙进程成为孤儿；worker 自身也在进程组中，其 SIGTERM handler 仍会执行，因此记录被中断结果（`failed`、signal `terminated`、退出码 `128+15`）并正常发送通知。
+- **Windows**：`taskkill /PID <pid> /T /F` 强制终止 worker 及其子进程树；worker 可能来不及写最终状态，之后该任务会显示为 `stale`。
+- **拒绝情况**：未知 id（`not found`）、非运行中（`is not running (status: ...)`）与前台任务（`is a foreground job; -kill only stops background jobs started with -d`）均退出 `1`；与 `-d`/`-ps`/`-status`/`-file` 或位置参数冲突是 usage 错误（退出 `2`）。
 
 ## 13. 文件发送（`-file`，R15）
 

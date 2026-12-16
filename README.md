@@ -19,7 +19,7 @@ The command's output passes straight through to the terminal (stdout/stderr are 
 - Cross-compiled for Linux / macOS / Windows × amd64 / arm64 (a tag triggers GitHub Actions to build the release)
 - A failed delivery only prints to stderr and never changes the command's exit code
 - The layer is importable as a Go library (`message.Execute` / `Report` / `SendAll` / `notify.ParseRobots`), or piece by piece
-- Tracks every command it starts in a local job registry: `message -ps` lists running/finished jobs, `message -status <id>` shows details
+- Tracks every command it starts in a local job registry: `message -ps` lists running/finished jobs, `message -status <id>` shows details, `message -kill <id>` stops a running background job
 - Background mode: `message -d -- cmd` detaches the command, writes its output to a per-job log, and still sends the same notification
 - Send a file directly: `message -file <path>` uploads a local file to every configured robot (WeCom and Discord natively; other channels are skipped with an explicit error) and exits
 - @-mention reminders configured entirely in `MESSAGE_ROBOT` via a `@target` channel prefix (no new flag)
@@ -59,6 +59,7 @@ message -d [options] -- <command> [args...]
 message [options] -file <path>
 message -ps
 message -status <job-id>
+message -kill <job-id>
 ```
 
 `message` parses its own options, and everything after the first non-option argument (or after `--`) is handed to the child process unchanged. Flags that share a name with `message`'s own options are therefore never swallowed:
@@ -78,6 +79,7 @@ Options:
 | `-d` | Run the command in a detached background worker and return immediately |
 | `-ps` | List jobs started by `message` (foreground and background) |
 | `-status <id>` | Show one job by id (the PID shown by `-ps`) |
+| `-kill <id>` | Send SIGTERM to a running background job (started with `-d`) and its process group; on Windows the process tree is force-terminated |
 | `-file <path>` | Upload a local file to the configured robots and exit. Does not run a command; WeCom and Discord upload directly, other channels are skipped with an explicit error |
 
 ### Environment variables
@@ -157,6 +159,7 @@ When the command fails the title becomes `❌ Command failed (exit code N)` and 
 | `-d` background job started | `0` (parent returns as soon as the worker is spawned) |
 | `-d` background job failed to spawn | `1` |
 | `-ps` / `-status` failed or unknown job | `1` |
+| `-kill` unknown job, non-running job, foreground job, or kill failure | `1` |
 | `-file` delivered to at least one supporting channel with no supporting-channel failure | `0` |
 | `-file` failed (a supporting channel failed, or no configured channel supports files) | `1` |
 
@@ -192,6 +195,15 @@ $ message -status 83142
 
 A running record whose process has disappeared is shown as `stale`. Tracking covers only jobs started by `message` (not arbitrary OS processes), and daemon logs are not rotated — remove old files under `<state>/logs/` manually.
 
+Stop a running background job with `-kill <id>` (the job id shown by `-ps`):
+
+```console
+$ message -kill 83142
+message: sent termination signal to job 83142
+```
+
+On Unix the whole process group of the background worker receives SIGTERM, so the wrapped command and its children stop together while the worker still records the interrupted result and sends the normal notification. Foreground jobs and jobs that are already finished are rejected; `-kill` exits `1` for an unknown id, a non-running job or a kill failure.
+
 ### Sending a file
 
 Use `-file <path>` to send a local file to every robot configured in `MESSAGE_ROBOT`; it is a file-only mode and does not run a command:
@@ -211,7 +223,7 @@ message: delivered file report.pdf to Discord
 | Slack | No (webhook incoming messages cannot attach files; bots need `files.upload`) | Skipped with an explicit error |
 
 - The file must be a regular file (missing path / directory exits `1`).
-- `-file` cannot be combined with `-d`, `-ps`, `-status` or command arguments (exit `2`).
+- `-file` cannot be combined with `-d`, `-ps`, `-status`, `-kill` or command arguments (exit `2`).
 - `-dry-run` prints, for each channel, `===== <Channel> file =====` with the file name and size (or `(unsupported)` plus the reason), forcing WeCom/Discord to be supported in the preview; nothing is uploaded.
 - `-quiet` suppresses the per-channel delivered lines; `-timeout` applies per channel; failures and skipped channels are always printed to stderr.
 

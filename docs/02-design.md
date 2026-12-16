@@ -70,6 +70,7 @@ message [options] -file <path>
 | `-d` | false | Run the command in a detached background worker and return immediately |
 | `-ps` | false | List jobs started by `message` (foreground and background) |
 | `-status` | "" | Show one job by ID (the PID shown by `-ps`) |
+| `-kill` | "" | Send SIGTERM to a running background job started with `-d` and its process group; rejects foreground/finished/unknown jobs |
 | `-file` | "" | Upload a local file to the configured robots and exit; cannot be combined with `-d`/`-ps`/`-status` or command arguments |
 
 ## 4. Executor
@@ -197,10 +198,13 @@ print all errors after sorting them as strings
 | `-d` background job failed to spawn | `1` | error printed to stderr |
 | `-ps` / `-status` success | `0` | table / detail printed |
 | `-ps` / `-status` state read error, or unknown job id | `1` | error printed to stderr |
+| `-kill` success (signal sent) | `0` | `message: sent termination signal to job <id>` |
+| `-kill` unknown id, non-running job, foreground job, or kill failure | `1` | clear error printed to stderr |
+| `-kill` with `-d`/`-ps`/`-status`/`-file` or command args | `2` | usage error printed to stderr |
 | `-file` delivered (at least one supporting channel succeeded, no supporting channel failed) | `0` | `sendFileCommand` |
 | `-file` failed (a supporting channel failed, or no configured channel supports files) | `1` | error printed to stderr |
 | `-file` missing file / directory / unset `MESSAGE_ROBOT` | `1` | error printed to stderr |
-| `-file` with `-d`/`-ps`/`-status` or command args | `2` | usage error printed to stderr |
+| `-file` with `-d`/`-ps`/`-status`/`-kill` or command args | `2` | usage error printed to stderr |
 
 ## 9. Edge cases
 
@@ -217,7 +221,10 @@ print all errors after sorting them as strings
 | `-d` worker logs | Output is appended to a per-job log file and never rotated; remove old files under `<state>/logs/` manually |
 | Job record whose process died | `-ps` / `-status` mark it `stale`; auto-restart and retry are out of scope |
 | `-d` combined with `-ps` / `-status` | `-ps` / `-status` take precedence and print existing jobs; `-d` is ignored |
-| `-file` with `-d` / `-ps` / `-status` / command args | Rejected with an explicit error and exit `2` (file mode is exclusive and cannot run a command) |
+| `-file` with `-d` / `-ps` / `-status` / `-kill` / command args | Rejected with an explicit error and exit `2` (file mode is exclusive and cannot run a command) |
+| `-kill` on a foreground job | Rejected: `message: job <id> is a foreground job; -kill only stops background jobs started with -d`, exit `1` |
+| `-kill` on a finished or stale job | Rejected: `message: job <id> is not running (status: <status>)`, exit `1` |
+| `-kill` on an unknown job | `message: job <id> not found`, exit `1` |
 | `-file` on a missing path or a directory | Error on stderr and exit `1`; no network request |
 | `-file` with unsupported channels | Feishu/DingTalk/Slack print `message: file delivery skipped <Channel>(<redacted>): ... not supported`, do not make requests, and do not count as delivered; a mixed configuration still succeeds if at least one supporting channel succeeds |
 | `-file` for a WeCom file over 20 MiB | Rejected before upload with the 20 MiB limit error; considered a failure of that supporting channel |
@@ -231,6 +238,7 @@ print all errors after sorting them as strings
 - CI runs `gofmt -l` + `go vet` + `go test -race`;
 - end to end: `-dry-run` verifies rendering; real webhooks are for users to test themselves (the repository stores no token);
 - importability: a temporary module `replace`s this repository, then after `go build` calls `Execute/Report/SendAll/notify.ParseRobots` (verifying that `internal/` is gone and the exported surface is sufficient);
+- job kill: `cmd/message/main_test.go` builds the binary, starts `-d -dry-run -- sh -c 'echo kill-me; sleep 30; echo should-not-finish'`, waits for `kill-me` in the log, runs `-kill <id>`, and asserts `message: sent termination signal to job <id>`, the job record ends `failed` with signal `terminated` and exit code `143`, the worker process is gone, and the log has no output after the kill;
 - job registry: `jobs_test.go` covers save/read/list round trip, invalid ids, missing records, empty state and stale detection (a dead PID from a short-lived `sh`);
 - daemon mode: `cmd/message/main_test.go` builds the binary, runs `-d -dry-run -- sh -c 'echo daemon-hello; sleep 0.3; exit 5'`, asserts the parent returns immediately, the job record ends in `failed` with exit code `5`, the log contains the output and the dry-run payload, and `-ps` / `-status` report the job.
 - file upload: `notify/file_test.go` covers the support matrix (WeCom/Discord yes; Feishu/DingTalk/Slack no), WeCom multipart `upload_media` + `msgtype=file` flow, upload `errcode` errors, the 20 MiB pre-upload rejection, Discord multipart `payload_json`/`files[0]` and error JSON, and missing/directory validation; `send_test.go` covers `SendFiles` index alignment and `PrintFileDryRun`; `cmd/message/main_test.go` covers `-file -dry-run`, unsupported-only failure, mixed WeCom+Slack delivery against `httptest`, missing file/directory, and rejected flag combinations.
@@ -245,13 +253,13 @@ message/
 │   └── message/
 │       ├── main.go        # package main: main() → os.Exit(run(...)), run forwards to message.Main
 │       └── main_test.go   # CLI-level tests (flag/help/--/exit code/dry-run)
-├── message.go             # package message: Version, usageText, Main (CLI orchestration, -d/-ps/-status)
+├── message.go             # package message: Version, usageText, Main (CLI orchestration, -d/-ps/-status/-kill)
 ├── exec.go                # Result, Execute/ExecuteWith, ExitStatus, Hostname
 ├── shell.go               # JoinCommand, ShellQuote
 ├── send.go                # Report, SendAll, SendFiles, Notify, PrintDryRun, PrintFileDryRun
 ├── jobs.go                # Job registry: Job, StateDir, SaveJob/ReadJob/ListJobs, stale detection
-├── proc_unix.go           # ProcessAlive via kill(pid, 0)
-├── proc_windows.go        # ProcessAlive via OpenProcess + GetExitCodeProcess
+├── proc_unix.go           # ProcessAlive via kill(pid, 0), terminateJob via SIGTERM to process group
+├── proc_windows.go        # ProcessAlive via OpenProcess + GetExitCodeProcess, terminateJob via taskkill /T /F
 ├── daemon.go              # spawnDaemon, daemon child env markers
 ├── daemon_unix.go         # setsid process attribute
 ├── daemon_windows.go      # detached process group / hidden window attributes
@@ -337,6 +345,14 @@ Dependency direction: `cmd/message` → `message` → `notify`; none of them imp
 - **Re-exec instead of `fork`** keeps the implementation portable (no unsafe fork in a Go runtime) and guarantees the daemon inherits the same binary and option parsing;
 - **Log file, no pipe** means the worker never blocks on a dead terminal and survives the parent exiting, but logs grow without rotation;
 - **State directory override** (`MESSAGE_STATE_DIR`) keeps tests and multiple users isolated from the real home directory.
+
+### 12.4 Killing background jobs (`-kill`, R17)
+
+`message -kill <id>` reads the job record, refreshes stale state, and only accepts a `running` job that has a `LogPath` (i.e. started with `-d`). It then calls `terminateJob(job.PID)` and prints `message: sent termination signal to job <id>` without waiting for the job to finish:
+
+- **Unix**: `syscall.Kill(-pid, syscall.SIGTERM)` signals the whole process group (background workers are session leaders via `setsid`), falling back to `kill(pid, SIGTERM)` on `ESRCH`. The wrapped command and its children stop together, avoiding orphaned grandchildren; the worker's own SIGTERM handler still runs because it is part of the group, so it records the interrupted result (`failed`, signal `terminated`, exit code `128+15`) and sends the normal notification.
+- **Windows**: `taskkill /PID <pid> /T /F` force-terminates the worker and its child tree; the worker may not record a final state, in which case the job later shows up as `stale`.
+- **Rejections**: unknown id (`not found`), non-running (`is not running (status: ...)`), and foreground jobs (`is a foreground job; -kill only stops background jobs started with -d`) all exit `1`; flag conflicts with `-d`/`-ps`/`-status`/`-file` or positional args are usage errors (exit `2`).
 
 ## 13. File sending (`-file`, R15)
 

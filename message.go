@@ -49,6 +49,7 @@ Usage:
   message -file <path>
   message -ps
   message -status <job-id>
+  message -kill <job-id>
 
 Options:
   -d              run the command in the background and return immediately
@@ -59,6 +60,7 @@ Options:
   -timeout 10s    timeout for each delivery
   -ps             list jobs started by message (foreground and background)
   -status <id>    show one job by id (the PID shown by -ps)
+  -kill <id>      terminate a running background job started with -d
   -version        print the version and exit
 
 Environment:
@@ -92,13 +94,16 @@ Examples:
   MESSAGE_ROBOT=... message -file ./report.pdf
   message -ps
   message -status 12345
+  message -kill 12345
 
 The exit code is the wrapped command's; a failed notification only prints to
 stderr and never changes the exit code. With -d the parent exits 0 once the
 background job has been started; the command's exit code and notification
 appear in the job record and the job log. With -file no command is run; the
 exit code is 0 when the file was delivered to at least one supporting channel
-and no supporting channel failed.
+and no supporting channel failed. With -kill the worker and its command
+process group receive SIGTERM (Windows: the process tree is terminated); the
+worker still records the interrupted result and reports it normally.
 `
 
 // Main implements the message command line: it parses args, runs the wrapped
@@ -123,6 +128,7 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		file        = fs.String("file", "", "upload a local file to the configured robots and exit")
 		listJobs    = fs.Bool("ps", false, "list jobs started by message")
 		statusJob   = fs.String("status", "", "show one job by id")
+		killJob     = fs.String("kill", "", "terminate a running background job by id")
 	)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -135,8 +141,8 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if *file != "" {
-		if *daemon || *listJobs || *statusJob != "" {
-			fmt.Fprintln(stderr, "message: -file cannot be combined with -d, -ps or -status")
+		if *daemon || *listJobs || *statusJob != "" || *killJob != "" {
+			fmt.Fprintln(stderr, "message: -file cannot be combined with -d, -ps, -status or -kill")
 			return 2
 		}
 		if len(fs.Args()) > 0 {
@@ -144,6 +150,17 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 2
 		}
 		return sendFileCommand(*file, *dryRun, *quiet, *timeout, stderr)
+	}
+	if *killJob != "" {
+		if *daemon || *listJobs || *statusJob != "" {
+			fmt.Fprintln(stderr, "message: -kill cannot be combined with -d, -ps or -status")
+			return 2
+		}
+		if len(fs.Args()) > 0 {
+			fmt.Fprintln(stderr, "message: -kill does not run a command; remove the command arguments")
+			return 2
+		}
+		return killJobCommand(*killJob, stdout, stderr)
 	}
 	if *listJobs {
 		return listJobsCommand(stdout, stderr)
@@ -349,6 +366,33 @@ func statusJobCommand(id string, stdout, stderr io.Writer) int {
 	if job.LogPath != "" {
 		fmt.Fprintf(stdout, "Log:       %s\n", job.LogPath)
 	}
+	return 0
+}
+
+func killJobCommand(id string, stdout, stderr io.Writer) int {
+	job, err := ReadJob(id)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(stderr, "message: job %s not found\n", id)
+		} else {
+			fmt.Fprintf(stderr, "message: %v\n", err)
+		}
+		return 1
+	}
+	refreshJob(&job)
+	if job.Status != JobRunning {
+		fmt.Fprintf(stderr, "message: job %s is not running (status: %s)\n", id, job.Status)
+		return 1
+	}
+	if job.LogPath == "" {
+		fmt.Fprintf(stderr, "message: job %s is a foreground job; -kill only stops background jobs started with -d\n", id)
+		return 1
+	}
+	if err := terminateJob(job.PID); err != nil {
+		fmt.Fprintf(stderr, "message: cannot kill job %s: %v\n", id, err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "message: sent termination signal to job %s\n", id)
 	return 0
 }
 

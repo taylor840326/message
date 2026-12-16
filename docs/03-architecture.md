@@ -44,8 +44,8 @@ message/
 ├── shell.go                     # JoinCommand, ShellQuote
 ├── send.go                      # Report, SendAll, SendFiles, Notify, PrintDryRun, PrintFileDryRun
 ├── jobs.go                      # Job registry (StateDir, SaveJob/ReadJob/ListJobs, stale detection)
-├── proc_unix.go                 # ProcessAlive via kill(pid, 0)
-├── proc_windows.go              # ProcessAlive via OpenProcess + GetExitCodeProcess
+├── proc_unix.go                 # ProcessAlive via kill(pid, 0), terminateJob via SIGTERM to process group
+├── proc_windows.go              # ProcessAlive via OpenProcess + GetExitCodeProcess, terminateJob via taskkill /T /F
 ├── daemon.go                    # spawnDaemon, daemon child env markers
 ├── daemon_unix.go               # setsid attribute
 ├── daemon_windows.go            # detached process group / hidden window attributes
@@ -224,6 +224,21 @@ message -file path            notify.SendFiles                    webhook
 
 `-file` is an exclusive mode handled before `-ps`/`-status`: it never starts a command or writes a job record. Exit code is `0` only when at least one supporting channel was delivered and no supporting channel failed; an unsupported-only configuration exits `1` with a skip line for each configured channel.
 
+### 4.6 Killing a background job (`-kill`)
+
+```
+message -kill ID   → ReadJob + refreshJob
+                     ├ unknown → exit 1
+                     ├ status != running or no LogPath (foreground) → exit 1
+                     └ terminateJob(pid): Unix kill(-pid, SIGTERM) [ESRCH → kill(pid, SIGTERM)]
+                                          Windows taskkill /PID pid /T /F
+                         → print sent line, exit 0 (no waiting)
+worker receives SIGTERM → signal forwarder forwards to child → WaitStatus
+                         → recordJobResult (failed, signal, 128+signal) → Report → SendAll
+```
+
+`-kill` never runs a command and is checked after `-file` (which rejects it as a conflicting flag). The signal is asynchronous: success means the signal was delivered, not that the job has already finished. Rejections are exit `1`; flag conflicts and positional arguments are exit `2`.
+
 ## 5. Error model
 
 | Layer | Error source | Handling | User visibility |
@@ -238,6 +253,7 @@ message -file path            notify.SendFiles                    webhook
 | Daemon layer | `-d` fails to spawn the worker | print `message: cannot start in background: ...`, exit `1` | stderr |
 | File layer | missing path / directory / unset `MESSAGE_ROBOT` / `-file` flag conflict | print an explicit error and exit `1` (or `2` for flag conflicts); unsupported channels are skipped with a reason | stderr |
 | File upload layer | upload HTTP/errcode error, file over 20 MiB (WeCom), unsupported channel | per-channel error/skip is printed; exit `1` if a supporting channel failed or none supports files | stderr |
+| Job kill layer | unknown id / non-running or foreground job / signal delivery failure | print an explicit error and exit `1`; flag conflicts exit `2` | stderr |
 
 Principle: **errors only degrade, never escalate**—an error at any layer never changes the semantics of the "wrapped command".
 
@@ -296,7 +312,7 @@ Adding a message field: add the field to `Message` → insert it at the right po
 
 Adding a CLI option: `fs.Bool/Duration` in `message.Main` (`cmd/message` only wires things up and holds no flags), and keep the behavior "stop at the first non-option argument" (design D11).
 
-Adding a job field: add it to `Job` in `jobs.go` and (if `-status` should show it) update the formatting in `message.go`; keep the fixed header of `-ps`. Platform-specific process/daemon primitives live in build-tagged `proc_<os>.go` / `daemon_<os>.go`; a new platform must implement `ProcessAlive` and `daemonSysProcAttr`.
+Adding a job field: add it to `Job` in `jobs.go` and (if `-status` should show it) update the formatting in `message.go`; keep the fixed header of `-ps`. Platform-specific process/daemon primitives live in build-tagged `proc_<os>.go` / `daemon_<os>.go`; a new platform must implement `ProcessAlive`, `terminateJob` and `daemonSysProcAttr`. `-kill` relies on the platform `terminateJob(pid)` primitive.
 
 Adding @-mention support for a new channel: extend `normalizeMentionTarget` in `notify.go` for its accepted targets, render mentions in its `send<X>` payload (Feishu/DingTalk prepend/inline; Slack/Discord add content + allowed_mentions as appropriate), and add mention cases to `notify/mentions_test.go`.
 
@@ -427,3 +443,12 @@ The same English-first policy applies here: new code comments and user-visible s
 | Asset checksums | `gh release download v0.6.0 --repo taylor840326/message` then `shasum -a 256 -c checksums.txt` | all 6 files `OK` |
 | Version injection | `./message-v0.6.0-darwin-arm64 -version` | `message v0.6.0` |
 | Mention dry-run smoke | `MESSAGE_ROBOT='wecom@alice:key,feishu:tok,dingtalk@13800138000:tok:sec,slack@U012AB3CD:https://hooks.slack.com/services/T/B/S,discord@123456789012345678:https://discord.com/api/webhooks/1/T' ./message-v0.6.0-darwin-arm64 -dry-run -- sh -c 'echo release-check; exit 7'` | prints 4 `mentions:` lines for the configured channels, WeCom shows the reminder preview, no secret printed, exit `7` |
+
+### 9.13 `-kill` background job termination (local verification before v0.7.0)
+
+| Check | Command / run | Result |
+| --- | --- | --- |
+| Format / vet / unit tests / race | `go test ./... && go vet ./... && go test -race ./... && gofmt -l .` | all 3 packages pass, including the new `-kill` CLI tests and `TestKillDaemon` |
+| Cross-compile | `GOOS=linux go build ./...` / `GOOS=windows go build ./...` | pass |
+| Kill a running background job | `TestKillDaemon`: `message -d -dry-run -- sh -c 'echo kill-me; sleep 30; echo should-not-finish'`, wait for `kill-me`, then `message -kill <job>` | prints `message: sent termination signal to job <job>`, record ends `failed` with signal `terminated` and exit code `143`, worker exits, command does not continue |
+| Rejections | `-kill 999999` / `-kill <completed id>` / `-kill <foreground id>` / `-kill 123 -d` / `-kill 123 -- echo hi` | exit `1` with explicit error for unknown/non-running/foreground, exit `2` for flag conflicts |

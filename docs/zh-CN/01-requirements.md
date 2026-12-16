@@ -102,6 +102,7 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 - **不做多级通知策略**（只在结束时发一条，不区分成功/失败发不同群）；
 - **不做飞书签名校验**（要求机器人关闭「签名校验」，见 README）；钉钉加签已支持，但 Slack/Discord 的交互式 Bot、回调与入站消息不在范围内；
 - **不接管 shell 语义**：不解析管道、重定向、通配符——那是 shell 的事，`message` 只接收已经展开的 argv。
+- **不做任意进程的监管或扫描**：`-kill` 只向 `message` 通过 `-d` 启动的后台任务发信号，不提供自动重启或进程托管；
 - **不做基于 Bot token / 云盘的文件发送**：文件上传只使用现有 Webhook 的能力；飞书/钉钉/Slack 需要 bot token、媒体凭证或云盘 API 的文件发送不在范围内，目录、压缩包与多文件也不在范围内。
 
 ### 2.5 补充需求：通过 `MESSAGE_ROBOT` 增加 @ 提醒人（本轮）
@@ -109,6 +110,7 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 | # | 补充需求 | 解读 | 验收点 |
 | --- | --- | --- | --- |
 | R16 | 不增加新参数，在 `MESSAGE_ROBOT` 上增加 @ 提醒人功能 | 每个渠道前缀支持 `<channel>@<target>[+<target>]`（JSON 键同样支持）；目标：企业微信 userid、中国手机号或 `all`；飞书 `open_id`/`user_id` 或 `all`；钉钉手机号、userId 或 `all`；Slack 用户 ID 或 `here`/`channel`/`everyone`/`all`；Discord 纯数字用户 ID、`&roleID` 或 `here`/`everyone`/`all`。提醒仅随命令完成通知发送（前台与 `-d`），`-file` 不使用。各渠道发送方式：企业微信在 markdown 报告后另发一条短 `text` 消息携带 `mentioned_list` / `mentioned_mobile_list`；飞书在卡片正文与文本回退前加 `<at>` 标签；钉钉设置 `at` 对象并在 markdown 中加 `@target`；Slack 前置 `<@ID>` / `<!here>` / `<!channel>`；Discord 增加顶层 `content` 与 `allowed_mentions` | `MESSAGE_ROBOT='wecom@alice+13800138000:<key>'` 可解析且 `-dry-run` 打印提醒列表；非法目标（空列表、空白、非法 Slack/Discord ID）在解析时报错；五渠道 payload 均有 httptest 单测 |
+| R17 | 新增参数用于终止后台运行的 `message` 任务（已有 `-ps`/`-status`） | `message -kill <id>` 终止 `-d` 启动的运行中后台任务（id 为 `-ps` 显示的 worker PID）：Unix 向 worker 进程组发送 SIGTERM，worker 与被包装的命令/子进程一起停止；Windows 用 `taskkill /T /F` 终止进程树；worker 仍记录被中断的结果并正常发送通知；前台任务、已结束任务与未知 id 以退出码 `1` 拒绝；`-kill` 与 `-d`/`-ps`/`-status`/`-file` 或命令参数同用是 usage 错误（退出 `2`） | `message -kill <id>` 打印 `message: sent termination signal to job <id>` 并退出 `0`；任务记录以 `failed` 结束并带中断信号/退出码；随后 `-ps` 能看到该已结束任务；未知/非运行中/前台任务退出 `1` 并给出明确错误 |
 
 约束：
 
@@ -142,3 +144,4 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 - [ ] `MESSAGE_ROBOT='wecom@alice+13800138000:<key>'` 及飞书/钉钉/Slack/Discord 的等价前缀可解析出提醒目标，`-dry-run` 会列出
 - [ ] 非法提醒目标在解析 `MESSAGE_ROBOT` 时报错
 - [ ] 各渠道提醒 payload（企业微信额外 text、飞书 `<at>`、钉钉 `at`、Slack mention token、Discord `content` + `allowed_mentions`）均有单测覆盖
+- [ ] `message -kill <id>` 能终止运行中的后台任务，任务记录以 `failed` 带上中断信号结束，未知/非运行中/前台任务以退出码 `1` 拒绝

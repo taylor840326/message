@@ -19,7 +19,7 @@ $ MESSAGE_ROBOT=dingtalk:<token>:<secret>,slack:<webhook-url>,discord:<webhook-u
 - 多平台交叉编译：Linux / macOS / Windows × amd64 / arm64（GitHub Actions 打 tag 自动发布）
 - 推送失败只打印到 stderr，不改变命令本身的退出码
 - 可作为 Go 库引用（`message.Execute` / `Report` / `SendAll` / `notify.ParseRobots`），也可只取其中一段
-- 本地任务登记表跟踪它启动的每个命令：`message -ps` 列出运行中/已结束任务，`message -status <id>` 查看详情
+- 本地任务登记表跟踪它启动的每个命令：`message -ps` 列出运行中/已结束任务，`message -status <id>` 查看详情，`message -kill <id>` 终止正在运行的后台任务
 - 后台模式：`message -d -- cmd` 脱离终端运行命令，输出写入每任务日志，通知效果与前台一致
 - 直接发送文件：`message -file <path>` 把本地文件上传到已配置的机器人（企业微信、Discord 直发；其余渠道跳过并打印明确错误）后退出
 - 在 `MESSAGE_ROBOT` 里用 `@target` 渠道前缀配置提醒人（不增加新参数）
@@ -61,6 +61,7 @@ message -d [选项] -- <命令> [参数...]
 message [选项] -file <路径>
 message -ps
 message -status <任务id>
+message -kill <任务id>
 ```
 
 `message` 会解析自己的选项，遇到第一个非选项参数（或 `--`）后，剩下的全部原样交给子进程。因此子命令自己的参数即使和 `message` 的选项同名也不会被误吃：
@@ -80,6 +81,7 @@ $ message -- ls --version   # --version 属于 ls
 | `-d` | 在脱离终端的后台 worker 中运行命令并立即返回 |
 | `-ps` | 列出 `message` 启动的任务（前台与后台） |
 | `-status <id>` | 查看单个任务（id 为 `-ps` 显示的 PID） |
+| `-kill <id>` | 向运行中的后台任务（`-d` 启动）及其进程组发送 SIGTERM；Windows 上强制终止整个进程树 |
 | `-file <路径>` | 把本地文件上传到已配置的机器人后退出。不执行命令；企业微信与 Discord 直发，其余渠道跳过并打印明确错误 |
 
 ### 环境变量
@@ -159,6 +161,7 @@ Note: nightly build
 | `-d` 后台任务启动成功 | `0`（父进程在 worker 启动后立即返回） |
 | `-d` 后台任务启动失败 | `1` |
 | `-ps` / `-status` 失败或任务不存在 | `1` |
+| `-kill` 任务不存在、非运行中任务、前台任务或终止失败 | `1` |
 | `-file` 至少一个支持渠道发送成功且无支持渠道失败 | `0` |
 | `-file` 发送失败（支持渠道失败，或没有任何已配置渠道支持文件） | `1` |
 
@@ -194,6 +197,15 @@ $ message -status 83142
 
 进程已消失的 running 记录会显示为 `stale`。任务跟踪只覆盖 `message` 启动的任务（不是通用进程扫描器），后台日志不做轮转，需要时手动清理 `<state>/logs/` 下的旧文件。
 
+用 `-kill <id>`（id 为 `-ps` 显示的任务号）终止运行中的后台任务：
+
+```console
+$ message -kill 83142
+message: sent termination signal to job 83142
+```
+
+Unix 上会向后台 worker 的整个进程组发送 SIGTERM，使被包装的命令及其子进程一起停止，同时 worker 仍会记录被中断的结果并正常发送通知。前台任务和已结束的任务会被拒绝；任务不存在、非运行中或终止失败时 `-kill` 退出 `1`。
+
 ### 发送文件
 
 用 `-file <路径>` 把本地文件发送到 `MESSAGE_ROBOT` 中配置的所有机器人；这是仅发文件模式，不执行命令：
@@ -213,7 +225,7 @@ message: delivered file report.pdf to Discord
 | Slack | 不能（Incoming Webhook 不能带附件，需要 bot 的 `files.upload`） | 跳过并打印明确错误 |
 
 - 文件必须是普通文件（路径不存在或为目录时退出 `1`）。
-- `-file` 不能与 `-d`、`-ps`、`-status` 或命令参数同时使用（退出 `2`）。
+- `-file` 不能与 `-d`、`-ps`、`-status`、`-kill` 或命令参数同时使用（退出 `2`）。
 - `-dry-run` 对每个渠道打印 `===== <渠道> file =====`、文件名与大小（不支持渠道打印 `(unsupported)` 与原因），不执行任何上传；只要存在支持渠道即退出 `0`。
 - `-quiet` 关闭各渠道成功提示；`-timeout` 作用于每个渠道；失败与跳过信息始终打印到 stderr。
 

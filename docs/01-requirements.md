@@ -84,6 +84,7 @@ Constraints:
 | # | Additional requirement | Interpretation | Acceptance point |
 | --- | --- | --- | --- |
 | R16 | Add @-mention reminders without adding a new CLI parameter, configured in `MESSAGE_ROBOT` | Every channel prefix accepts `<channel>@<target>[+<target>]` (also as a JSON key); targets: WeCom userid, Chinese mobile number or `all`; Feishu `open_id`/`user_id` or `all`; DingTalk mobile number, userId or `all`; Slack user ID or `here`/`channel`/`everyone`/`all`; Discord numeric user ID, `&roleID` or `here`/`everyone`/`all`. Reminders are sent only with command-completion notifications (foreground and `-d`), not with `-file`. Per-channel delivery: WeCom sends the markdown report and then one extra short `text` message carrying `mentioned_list` / `mentioned_mobile_list`; Feishu prepends `<at>` tags to the card body and text fallback; DingTalk sets the `at` object and `@target` tokens; Slack prepends `<@ID>` / `<!here>` / `<!channel>`; Discord adds top-level `content` plus `allowed_mentions` | `MESSAGE_ROBOT='wecom@alice+13800138000:<key>'` parses and `-dry-run` prints the mention list; malformed targets (empty list, whitespace, invalid Slack/Discord IDs) are rejected at parse time; all five channels' payloads are covered by httptest unit tests |
+| R17 | Add a parameter to kill a background `message` job (`-ps`/`-status` already exist) | `message -kill <id>` terminates a running background job started with `-d` (id = worker PID shown by `-ps`): on Unix SIGTERM is sent to the worker's process group so the worker and the wrapped command/children stop together; on Windows the process tree is terminated with `taskkill /T /F`; the worker still records the interrupted result and sends the normal notification; foreground jobs, finished jobs and unknown ids are rejected with exit `1`; `-kill` combined with `-d`/`-ps`/`-status`/`-file` or command arguments is a usage error (exit `2`) | `message -kill <id>` prints `message: sent termination signal to job <id>` and exits `0`; the job record ends `failed` with the interruption signal/exit code; `-ps` then shows the finished job; unknown/non-running/foreground jobs exit `1` with a clear error |
 
 Constraints:
 
@@ -113,6 +114,7 @@ Explicitly out of scope, so that the thin shim does not grow into a platform:
 - **No multi-level notification strategy** (one message at the end only; no different groups for success vs failure);
 - **No Feishu signature verification** (robots must have "signature verification" disabled, see README); DingTalk signing is supported, but Slack/Discord interactive bots, callbacks and inbound messages are out of scope;
 - **Does not take over shell semantics**: pipes, redirections and globs are not parsed — that is the shell's job, and `message` only receives the already-expanded argv.
+- **No supervising or scanning arbitrary processes**: `-kill` only signals background jobs started by `message` with `-d`; there is no auto-restart or process supervision;
 - **No bot-token / cloud-drive file delivery**: file upload only uses what the existing webhooks support; Feishu/DingTalk/Slack files requiring bot tokens, media credentials or drive APIs are out of scope, as are directories, archives and multiple files.
 
 ## 5. Acceptance criteria
@@ -138,3 +140,4 @@ Every item below can be re-checked in the corresponding place in this repository
 - [ ] `MESSAGE_ROBOT='wecom@alice+13800138000:<key>'` and equivalent prefixes for Feishu/DingTalk/Slack/Discord parse into mention targets, and `-dry-run` lists them
 - [ ] Malformed mention targets are rejected when `MESSAGE_ROBOT` is parsed
 - [ ] Each channel's mention payload (WeCom extra text, Feishu `<at>`, DingTalk `at`, Slack mention tokens, Discord `content` + `allowed_mentions`) is covered by unit tests
+- [ ] `message -kill <id>` terminates a running background job, the record ends `failed` with the interruption signal, and unknown/non-running/foreground jobs are rejected with exit `1`
