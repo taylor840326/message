@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -23,6 +24,12 @@ type Result struct {
 	ExitCode int
 	// Signal is non-empty when the command was killed by a signal.
 	Signal string
+	// Stdout and Stderr hold the captured tail of each stream (at most
+	// OutputCaptureLimit bytes per stream) with ANSI escape sequences
+	// stripped. The captured bytes are also streamed to the original writers
+	// unchanged, so terminal output keeps its original formatting.
+	Stdout string
+	Stderr string
 }
 
 // Duration is how long the command ran.
@@ -32,7 +39,8 @@ func (r Result) Duration() time.Duration { return r.End.Sub(r.Start) }
 func (r Result) Succeeded() bool { return r.ExitCode == 0 }
 
 // Execute runs argv with stdio inherited from the current process, so output
-// streams straight to the terminal and stays pipeable.
+// streams straight to the terminal and stays pipeable. The stdout and stderr
+// streams are also teed into bounded tails for the notification report.
 func Execute(argv []string) Result {
 	return ExecuteWith(argv, os.Stdin, os.Stdout, os.Stderr)
 }
@@ -62,15 +70,59 @@ func ExecuteWith(argv []string, stdin io.Reader, stdout, stderr io.Writer) Resul
 
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stdin = stdin
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
+
+	// Use explicit pipes instead of letting os/exec create them through
+	// non-*os.File writers: that way stdout/stderr can be tee'd into bounded
+	// tails without Wait blocking forever on a background grandchild that
+	// inherited the pipe.
+	outR, outW, outErr := os.Pipe()
+	errR, errW, errErr := os.Pipe()
+	if outErr != nil || errErr != nil {
+		if outR != nil {
+			_ = outR.Close()
+			_ = outW.Close()
+		}
+		if errR != nil {
+			_ = errR.Close()
+			_ = errW.Close()
+		}
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
+	} else {
+		cmd.Stdout = outW
+		cmd.Stderr = errW
+	}
 
 	res.Start = time.Now()
 	if err := cmd.Start(); err != nil {
+		if outR != nil {
+			_ = outW.Close()
+			_ = outR.Close()
+			_ = errW.Close()
+			_ = errR.Close()
+		}
 		res.End = time.Now()
 		fmt.Fprintf(stderr, "message: cannot start %q: %v\n", argv[0], err)
 		res.ExitCode = 127
 		return res
+	}
+
+	var stdoutCap, stderrCap captureWriter
+	var copyWG sync.WaitGroup
+	if outR != nil {
+		_ = outW.Close()
+		_ = errW.Close()
+		copyWG.Add(2)
+		go func() {
+			defer copyWG.Done()
+			defer outR.Close()
+			_, _ = io.Copy(io.MultiWriter(&stdoutCap, stdout), outR)
+		}()
+		go func() {
+			defer copyWG.Done()
+			defer errR.Close()
+			_, _ = io.Copy(io.MultiWriter(&stderrCap, stderr), errR)
+		}()
 	}
 
 	sigCh := make(chan os.Signal, 4)
@@ -105,6 +157,27 @@ func ExecuteWith(argv []string, stdin io.Reader, stdout, stderr io.Writer) Resul
 	waitErr := cmd.Wait()
 	res.End = time.Now()
 	res.ExitCode, res.Signal = ExitStatus(waitErr, cmd.ProcessState)
+
+	if outR != nil {
+		// Normally the pipes reach EOF as soon as the command exits. If a
+		// background grandchild inherited them, give the drainers a short
+		// grace period and then close the read ends so the wrapper still
+		// returns when the wrapped command does.
+		done := make(chan struct{})
+		go func() {
+			copyWG.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(200 * time.Millisecond):
+			_ = outR.Close()
+			_ = errR.Close()
+			<-done
+		}
+		res.Stdout = stdoutCap.String()
+		res.Stderr = stderrCap.String()
+	}
 	return res
 }
 

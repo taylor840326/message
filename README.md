@@ -9,11 +9,12 @@ $ MESSAGE_ROBOT=wecom:<key>,feishu:<token> message -- make -j8
 $ MESSAGE_ROBOT=dingtalk:<token>:<secret>,slack:<webhook-url>,discord:<webhook-url> message -- make -j8
 ```
 
-The command's output passes straight through to the terminal (stdout/stderr are not captured), and `message`'s exit code is exactly the wrapped command's, so it drops into scripts, CI and crontab without changing existing logic.
+The command's output passes straight through to the terminal and is also captured: once the command finishes, the tails of its stdout and stderr are pushed inside the notification, with the whole message capped at 4096 UTF-8 bytes. `message`'s exit code is exactly the wrapped command's, so it drops into scripts, CI and crontab without changing existing logic.
 
 ## Features
 
 - Pushes once the command finishes: command line, start/finish time, duration, exit code, host name, extra note
+- Captures stdout and stderr by default (ANSI escapes stripped from the captured copy) and renders non-empty streams as separate labelled code blocks in the notification; the whole message is kept within 4096 UTF-8 bytes with tail truncation
 - WeCom (markdown message with a red/green header), Feishu (interactive card, automatically falling back to plain text when cards are disabled), DingTalk (markdown message, optional HMAC-SHA256 signing), Slack (incoming webhook, mrkdwn) and Discord (channel webhook, coloured embed)
 - **Zero third-party dependencies** at runtime, a single static binary
 - Cross-compiled for Linux / macOS / Windows × amd64 / arm64 (a tag triggers GitHub Actions to build the release)
@@ -146,6 +147,24 @@ Note: nightly build
 
 When the command fails the title becomes `❌ Command failed (exit code N)` and the Feishu card header turns red; when the command is killed by a signal the title is `⚠️ Command interrupted (signal: killed)`. Slack uses its mrkdwn dialect (`*bold*`, inline-code command); Discord renders a coloured embed (green success / orange interrupted / red failure).
 
+### Captured output
+
+The command's stdout and stderr are streamed to the terminal unchanged and also captured for the notification. ANSI escape sequences are stripped from the captured copy; non-empty streams appear after `Note:` as separate code blocks:
+
+````
+stdout:
+```
+make: building...
+...
+```
+stderr:
+```
+warning: ...
+```
+````
+
+The whole report is capped at **4096 UTF-8 bytes** — the strictest single-message limit among the five channels (WeCom markdown). When the output is longer, the tail is kept with a `… [truncated]` marker, and `Command` / `Host` / `Note` are trimmed as needed so the message never exceeds the limit. Capture is always on and needs no flag; at most the last 64 KiB of each stream is held in memory. Because stdout/stderr go through pipes, programs that check for a TTY may disable colours or change buffering, and the terminal copy is streamed without rewriting.
+
 ### Exit codes
 
 | Situation | Exit code |
@@ -260,7 +279,7 @@ Each layer is also usable on its own:
 
 | API | Purpose |
 | --- | --- |
-| `message.Execute(argv)` / `ExecuteWith(...)` | Run and measure only; returns a `Result` (exit code, signal, start/end) |
+| `message.Execute(argv)` / `ExecuteWith(...)` | Run and measure; returns a `Result` (exit code, signal, start/end, captured stdout/stderr) |
 | `message.Report(res, note)` | Convert a `Result` into a `notify.Message` |
 | `message.SendAll(endpoints, msg, timeout)` | Deliver concurrently to any number of channels; errors are index-aligned |
 | `message.SendFiles(endpoints, file, timeout)` | Upload a `notify.File` concurrently; one error per endpoint, index-aligned |

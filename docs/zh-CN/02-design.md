@@ -11,7 +11,7 @@ message [选项] -- <命令> [参数...]
    │
    ├─1─ message.Main：解析自身选项（到第一个非选项参数/`--` 为止），剩余 argv 归子命令
    │
-   ├─2─ message.ExecuteWith：exec 子命令，stdin/stdout/stderr 直接继承本进程（不管道、不缓冲）
+   ├─2─ message.ExecuteWith：用 os.Pipe 连接子进程 stdio；goroutine 把 stdout/stderr tee 给调用方 writer 与尾部捕获（剥离 ANSI）
    │       └─ 同时监听 SIGINT/SIGTERM，转发给子进程；二次信号直接 SIGKILL
    │
    ├─3─ Result：等待结束，计算退出码：正常退出→ExitCode；被信号杀→128+信号值；启动失败→127
@@ -32,7 +32,7 @@ message [选项] -- <命令> [参数...]
 | # | 决策 | 备选方案 | 为什么 |
 | --- | --- | --- | --- |
 | D1 | 独立的 Go 二进制，`message -- cmd` | shell 函数 / `trap` 包装 | 跨平台（Windows 无 bash trap）、可分发、不依赖用户改 shell 配置；Go 交叉编译 6 平台零成本 |
-| D2 | 子进程**继承** stdio，不 pipe + tee | pipe 后自己转发并缓存输出 | 继承后终端行为、isatty 判断、管道、颜色、进度条全部保持原样；pipe 会改变子进程行为（很多程序检测到非 tty 就关掉颜色/进度），还要处理 SIGPIPE 与截断 |
+| D2 | stdio 走**管道 + tee**（R18） | 直接继承 stdio（v0.1–v0.7 的行为） | R18 需要把命令的 stdout/stderr 附进通知；管道跨平台且零依赖。取舍：检测 `isatty` 的程序可能关闭颜色或改变缓冲；终端副本仍逐字节流式透传，捕获副本剥离 ANSI。PTY/ConPTY 能保留 `isatty`，但复杂度高且会合并 stdout/stderr |
 | D3 | 退出码用 `ps.Sys().(syscall.WaitStatus)` 判定 `Signaled()` | 直接用 `ee.ExitCode()` | `ExitCode()` 对「被信号杀死」返回 -1，无法区分 SIGKILL/SIGTERM，也没有 137/143 语义；`WaitStatus` 能拿到真实信号 |
 | D4 | 信号转发：SIGINT/SIGTERM 转给子进程，**第二次**信号直接 `Kill()` | 只转发不升级 / 不转发 | 子进程通常在同一个进程组里本来就能收到 Ctrl-C，转发覆盖 systemd、setsid 等场景；升级为 SIGKILL 防止「子进程忽略 TERM 导致包装器永远挂着」 |
 | D5 | 多渠道路由用 goroutine + WaitGroup 并发 | 顺序发送 | 两个群机器人互不相关，串行会把总耗时变成两倍；单渠道慢/挂不拖累另一个 |
@@ -77,12 +77,12 @@ message [选项] -file <路径>
 
 `ExecuteWith(argv, stdin, stdout, stderr)` 的职责边界：**只负责跑和量，不负责判断成败语义**；`Execute(argv)` 是它继承 `os.Stdin/Stdout/Stderr` 的简写。
 
-- `exec.Command(argv[0], argv[1:]...)`，stdio 三项用调用方传入的 reader/writer（nil 回落 `os.Stdin/Stdout/Stderr`）；
+- `exec.Command(argv[0], argv[1:]...)`，stdin 用调用方传入的 reader（nil 回落 `os.Stdin`）；stdout/stderr 用 `os.Pipe()` 连接，每个流一个 goroutine 把管道内容同时写给调用方 writer 与 `captureWriter`（64 KiB 尾部缓冲 + ANSI 剥离）；`Wait` 后留 200ms drain 宽限，确保最后字节到达两侧；
 - 空 argv → 直接 `ExitCode=127` + `message: no command specified`（不 panic）；
 - 启动失败（`ENOENT`、`EACCES`）→ 立即返回 `ExitCode=127`，stderr 打印 `message: cannot start "x": ...`；
 - 成功启动后 `signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)`，goroutine 把信号转给 `cmd.Process`；`defer close(done)` 保证函数返回时 goroutine 退出（库可反复调用，不泄漏）；
 - 用 `atomic.Bool` 记录「是否已经转发过一次」，第二次直接 `Kill()`；
-- `cmd.Wait()` 返回后统一走 `ExitStatus(err, ps)` 折算退出码；结果装进 `Result`（命令行、主机、起止时间、退出码、信号）。
+- `cmd.Wait()` 返回后统一走 `ExitStatus(err, ps)` 折算退出码；结果装进 `Result`（命令行、主机、起止时间、退出码、信号、捕获的 `Stdout` / `Stderr`）。
 
 ## 5. 消息模型与渲染
 
@@ -98,10 +98,12 @@ type Message struct {
 	ExitCode int
 	Signal   string        // 非空表示被信号中断
 	Note     string        // MESSAGE_BODY，可为空
+	Stdout   string        // 捕获的 stdout（已剥离 ANSI），可为空
+	Stderr   string        // 捕获的 stderr（已剥离 ANSI），可为空
 }
 ```
 
-### 5.1 字段顺序（三种渲染完全一致）
+### 5.1 字段顺序（所有渲染一致）
 
 | 顺序 | 标签 | 值来源 | 截断 |
 | --- | --- | --- | --- |
@@ -112,16 +114,20 @@ type Message struct {
 | 5 | 退出码 | `ExitCode` | — |
 | 6 | 主机 | `Hostname()`；为空则整行省略 | 200 rune |
 | 7 | 特殊说明 | `MESSAGE_BODY`；为空则**保留标签、值为空** | 2000 rune |
+| 8 | `stdout:` 区块 | `Message.Stdout`；为空则省略；渲染为围栏代码块 | 整条消息 4096 字节预算，保留尾部 |
+| 9 | `stderr:` 区块 | `Message.Stderr`；为空则省略；渲染为围栏代码块 | 整条消息 4096 字节预算，保留尾部 |
 
-### 5.2 三种渲染
+### 5.2 所有渲染
+
+所有文本类渲染都经过 `notify/render.go`（`Message.renderWith`）：整条报告上限为 **4096 UTF-8 字节**，即五个渠道中单条消息最严格的限制（企业微信 markdown）。先裁剪 `Command`/`Host`/`Note` 字段，再把剩余预算分给 `stdout` 与 `stderr` 区块；超长输出保留尾部并加 `… [truncated]` 标记；正文含反引号时加长代码围栏。Discord 把同一预算用于 `len(content) + 1 + embedTextLen(embed)`。
 
 | 渲染 | 用在哪 | 特点 |
 | --- | --- | --- |
 | `Text()` | `-dry-run` 输出、飞书文本回退 | 纯文本，首行标题，之后 `标签：值` |
 | `Markdown()` | 企业微信群机器人（`msgtype=markdown`） | 首行加粗标题；字段用 `> ` 引用块；命令值用反引号包住 |
 | `CardBody()` | 飞书交互式卡片 `div.lark_md` | 标签加粗；不用反引号（lark_md 行内代码语法不同） |
-| `SlackMarkdown()` | Slack Incoming Webhook | Slack mrkdwn：标题 `*...*` 加粗、`*标签*: 值`、命令用反引号包住，上限 3900 rune |
-| `discordEmbed()` | Discord 频道 Webhook | 彩色 embed（绿/橙/红状态色），每个消息字段对应一个 embed field，值按 Discord 限制截断 |
+| `SlackMarkdown()` | Slack Incoming Webhook | Slack mrkdwn：标题 `*...*` 加粗、`*标签*: 值`、命令用反引号包住，在统一 4096 字节预算内渲染 |
+| `discordEmbed()` | Discord 频道 Webhook | 彩色 embed（绿/橙/红状态色），每个消息字段对应一个 embed field，值与顶层 mention `content` 一起控制在 4096 字节预算内 |
 
 标题（`Title()`）三态：
 
@@ -210,8 +216,8 @@ for i, ep := range endpoints:
 
 | 情况 | 行为 |
 | --- | --- |
-| 命令输出巨大 | 与 `message` 无关：stdio 是继承的，不经过本进程内存 |
-| 命令是交互式 TUI | stdio 继承，TUI 正常工作；结束前终端被 TUI 占用，推送在其后 |
+| 命令输出巨大 | 实时流向终端，每个流只在内存中缓存最后 64 KiB；通知只保留能装进 4096 字节预算的部分（尾部 + 截断标记） |
+| 命令是交互式 TUI | stdout/stderr 现在是管道，依赖真实终端的程序行为可能不同；终端副本仍原样流式输出，推送在命令结束后进行 |
 | 用户 Ctrl-C | 子进程收到 SIGINT；若忽略，第二次 Ctrl-C 由 `message` 发 SIGKILL |
 | 子进程 `setpgid` 自成进程组 | 转发逻辑保证仍能收到信号（这是 D4 的意义） |
 | `MESSAGE_BODY` 含换行 | 原样进入消息（多行备注），仅在超过 2000 rune 时截断 |
@@ -229,12 +235,15 @@ for i, ep := range endpoints:
 | `-file` 配置了不支持渠道 | 飞书/钉钉/Slack 打印 `message: file delivery skipped <Channel>(<redacted>): ... not supported`，不发请求、不计入成功；混合配置中只要支持渠道成功仍算成功 |
 | `-file` 企业微信文件超过 20 MiB | 上传前拒绝并给出 20 MiB 上限错误；视为该支持渠道失败 |
 | `-file -dry-run` | 支持渠道打印文件名/大小，其他渠道打印不支持原因；不读取文件内容、不产生网络请求 |
+| 命令输出含 ANSI 转义 / 反引号 / 非法 UTF-8 字节 | 终端仍收到原始字节；捕获副本剥离完整 ANSI 序列、保留其他文本，切片时把非法 UTF-8 替换为 U+FFFD，正文含反引号时使用更长围栏 |
+| 提醒前缀 + 超长输出 | Slack/飞书/钉钉把 mention token 纳入 4096 字节渲染预算；Discord 从 embed 预算中减去顶层 `content` 长度 |
 
 ## 10. 测试策略
 
 - `notify`：`httptest` 起假 webhook，断言请求体（`msgtype`、markdown content、卡片 header）、错误码分支、飞书卡片→文本回退（断言两次请求）、钉钉加签/时间戳/errcode、Slack `ok` 校验、Discord embed/2xx/错误 JSON、五渠道前缀解析、`Redacted` 不泄露；
 - 根包 `message`：`ExecuteWith` 的退出码/启动失败/空 argv、`Report` 的字段映射、`SendAll` 的下标对齐、`PrintDryRun` 的双渠道渲染、`JoinCommand/ShellQuote` 的引号用例（空格、空串、单引号、shell 元字符）；
 - `cmd/message`：只测 CLI 接线——`-version`、`-h`、无命令、未知选项、`--` 之后的参数归子命令、退出码透传、`-dry-run` 输出双渠道渲染（用缓冲替代真实 stdio，不碰网络）；
+- 捕获输出：`capture_test.go` 覆盖跨 Write 剥离 ANSI、残缺 ESC、64 KiB 尾部缓冲与 UTF-8 安全切片；`exec_test.go` 校验 stdout/stderr 分开捕获且终端 writer 仍收到原始字节；`notify/render_test.go` 覆盖代码块、空流省略、尾部截断、UTF-8 安全、围栏转义、超长 prefix 保护与五渠道 payload；
 - CI 跑 `gofmt -l` + `go vet` + `go test -race`；
 - 端到端：`-dry-run` 验证渲染；真实 webhook 由使用者自测（仓库不保存任何 token）；
 - 可引用性：临时模块 `replace` 到本仓库，`go build` 后调用 `Execute/Report/SendAll/notify.ParseRobots`（验证 `internal/` 已消失、导出面够用）；
@@ -255,6 +264,7 @@ message/
 │       └── main_test.go   # CLI 级测试（flag/help/--/退出码/dry-run）
 ├── message.go             # package message：Version、usageText、Main（CLI 编排、-d/-ps/-status/-kill）
 ├── exec.go                # Result、Execute/ExecuteWith、ExitStatus、Hostname
+├── capture.go             # OutputCaptureLimit、captureWriter、ansiStripper
 ├── shell.go               # JoinCommand、ShellQuote
 ├── send.go                # Report、SendAll、SendFiles、Notify、PrintDryRun、PrintFileDryRun
 ├── jobs.go                # 任务登记表：Job、StateDir、SaveJob/ReadJob/ListJobs、stale 检测
@@ -263,9 +273,12 @@ message/
 ├── daemon.go              # spawnDaemon、后台子进程环境标记
 ├── daemon_unix.go         # setsid 进程属性
 ├── daemon_windows.go      # detached 进程组 / 隐藏窗口属性
+├── capture_test.go        # 捕获输出 / ANSI 剥离单测
 ├── jobs_test.go           # 任务登记表单测
 ├── notify/                # 公开通知包：模型/渲染/解析/协议（原 internal/notify）
 │   ├── notify.go           # 模型、ParseRobots、HTTP 传输、脱敏
+│   ├── render.go           # 统一 4096 字节渲染、输出代码块、字段裁剪
+│   ├── render_test.go      # 渲染与各渠道 payload 长度单测
 │   ├── wecom.go
 │   ├── feishu.go
 │   ├── dingtalk.go         # 钉钉 markdown + 可选 HMAC-SHA256 加签
@@ -286,8 +299,8 @@ message/
 | 函数 / 类型 | 作用 | 典型用法 |
 | --- | --- | --- |
 | `Version` | 版本字符串，`-ldflags -X` 覆写 | `message --version` |
-| `Execute(argv)` / `ExecuteWith(argv, stdin, stdout, stderr)` | 执行并计时，返回 `Result` | 只要「跑 + 耗时 + 退出码」 |
-| `Result`（`Duration()`、`Succeeded()`） | 一次执行的结果 | 自定义判断/落库 |
+| `Execute(argv)` / `ExecuteWith(argv, stdin, stdout, stderr)` | 执行、计时并捕获 stdout/stderr，返回 `Result` | 只要「跑 + 耗时 + 退出码 + 捕获输出」 |
+| `Result`（`Duration()`、`Succeeded()`、`Stdout`、`Stderr`） | 一次执行的结果，含捕获输出 | 自定义判断/落库 |
 | `ExitStatus(err, ps)` | 把 `Wait` 错误折算成退出码与信号名 | 复用自己的执行逻辑时复用折算 |
 | `Hostname()` | 主机名（取不到返回空） | 拼自检信息 |
 | `JoinCommand(argv)` / `ShellQuote(s)` | 还原可直接粘贴的 shell 命令行 | 日志、告警文案 |
@@ -400,9 +413,16 @@ message/
 | 企业微信 | 先发 markdown 报告；配置提醒时再发一条 `msgtype=text` 消息：`content` 为 `Reminder: <title>`，`mentioned_list` 放 userid/`@all`，`mentioned_mobile_list` 放中国手机号。 |
 | 飞书 | 卡片 `lark_md` 正文前加 `<at id=target></at>`（`all` → `<at id=all></at>`）；文本回退前加 `<at user_id="target">name</at>`（`all` 显示 `All`）。 |
 | 钉钉 | markdown `text` 末尾追加 `\n\n@target @all`，顶层 `at` 对象携带 `atMobiles`、`atUserIds`、`isAtAll`。 |
-| Slack | 消息文本前加 mention token（`all`/`channel` → `<!channel>`，`here`/`everyone` → `<!here>`/`<!everyone>`，用户 ID → `<@ID>`），并用 `limit(..., 3900)` 截断。 |
+| Slack | 消息文本前加 mention token（`all`/`channel` → `<!channel>`，`here`/`everyone` → `<!here>`/`<!everyone>`，用户 ID → `<@ID>`），在统一 4096 字节预算内渲染。 |
 | Discord | 顶层 `content` 放 `<@ID>`、`<@&role>`、`@here` 或 `@everyone`；`allowed_mentions` 只解析配置的用户/角色/`everyone`；embeds 不变。 |
 
 - 提醒仅用于命令完成通知，包括 `-d` 后台任务；`-file` 忽略提醒。
 - `-dry-run` 逐端点打印 `mentions: a, b`，企业微信额外预览提醒文本；不发网络请求、不打印 secret。
 - 取舍：复用前缀保持配置方式与零依赖；企业微信 markdown 没有 mention 字段因此需要第二条消息（若 markdown 成功但提醒文本失败，该渠道按失败上报）；Discord 必须用 `content` 因为 embed 内 mention 不会通知；Slack/Discord 的严格校验用于提前发现「把用户名当 ID」之类的配置错误。
+
+## 15. 捕获 stdout/stderr（R18）
+
+- **捕获路径**：`ExecuteWith` 将 stdout/stderr 接到 OS 管道，每个流一个 goroutine 拷贝到 `io.MultiWriter`——调用方的终端 writer（原始字节、不改写）与 `captureWriter`（ANSI 剥离 + 64 KiB 尾部环形缓冲）。暴露 `Result.Stdout`/`Result.Stderr`；`Report` 复制进 `notify.Message`。
+- **格式保留**：捕获文本保留字节/换行/空格/缩进；只有捕获副本剥离完整 ANSI 控制序列（终端副本不动）。缺失的流不进通知（不渲染空的 `stdout:`/`stderr:` 块）；两个流都存在时以独立围栏代码块渲染在 `Note` 字段之后。
+- **单条消息上限**：各渠道限制不同——企业微信 markdown 为 4096 UTF-8 字节，飞书卡片/消息、钉钉 markdown、Slack 文本与 Discord embed 各有上限。渲染统一以 **4096 UTF-8 字节**为整条消息上限（最严格者），扣除 mention 前缀与 Discord `content`。超长输出保留尾部 + `… [truncated]`，并优先裁剪 `Command`/`Host`/`Note`。不拆成多条消息。
+- **测试**：`capture_test.go`、`exec_test.go`、`send_test.go`、`notify/render_test.go`。

@@ -43,6 +43,11 @@ type Message struct {
 	ExitCode int
 	Signal   string
 	Note     string
+	// Stdout and Stderr are the captured command output (ANSI escapes
+	// stripped, tail-bounded). They are rendered as separate labeled code
+	// blocks after the regular fields when non-empty.
+	Stdout string
+	Stderr string
 }
 
 // Succeeded reports whether the command exited with status 0.
@@ -181,38 +186,23 @@ func (m Message) fields() []field {
 }
 
 // Markdown renders the message as WeCom markdown, which understands bold,
-// inline code and the "> " quote prefix.
+// inline code and the "> " quote prefix. The whole rendering is kept within
+// MaxMessageBytes UTF-8 bytes.
 func (m Message) Markdown() string {
-	var b strings.Builder
-	b.WriteString("**" + m.Title() + "**\n")
-	for _, f := range m.fields() {
-		if f.label == "Command" {
-			fmt.Fprintf(&b, "> %s: `%s`\n", f.label, f.value)
-			continue
-		}
-		fmt.Fprintf(&b, "> %s: %s\n", f.label, f.value)
-	}
-	return strings.TrimRight(b.String(), "\n")
+	return m.render(styleMarkdown, "", "", MaxMessageBytes)
 }
 
 // CardBody is the Feishu card body: lark_md with bold labels, no inline code.
+// The whole rendering is kept within MaxMessageBytes UTF-8 bytes.
 func (m Message) CardBody() string {
-	var b strings.Builder
-	for _, f := range m.fields() {
-		fmt.Fprintf(&b, "**%s**: %s\n", f.label, f.value)
-	}
-	return strings.TrimRight(b.String(), "\n")
+	return m.render(styleCard, "", "", MaxMessageBytes)
 }
 
 // Text is the plain-text rendering used by Feishu's text fallback and by
-// -dry-run output.
+// -dry-run output. The whole rendering is kept within MaxMessageBytes UTF-8
+// bytes.
 func (m Message) Text() string {
-	var b strings.Builder
-	b.WriteString(m.Title() + "\n")
-	for _, f := range m.fields() {
-		fmt.Fprintf(&b, "%s: %s\n", f.label, f.value)
-	}
-	return strings.TrimRight(b.String(), "\n")
+	return m.render(styleText, "", "", MaxMessageBytes)
 }
 
 // ParseRobots turns the MESSAGE_ROBOT environment value into endpoints.

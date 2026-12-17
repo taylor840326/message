@@ -23,6 +23,8 @@ func Report(res Result, note string) notify.Message {
 		ExitCode: res.ExitCode,
 		Signal:   res.Signal,
 		Note:     note,
+		Stdout:   res.Stdout,
+		Stderr:   res.Stderr,
 	}
 }
 

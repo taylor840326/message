@@ -76,3 +76,38 @@ func TestExitStatusSuccess(t *testing.T) {
 		t.Fatalf("ExitStatus(nil) = (%d, %q), want (0, \"\")", code, signal)
 	}
 }
+
+func TestExecuteCapturesOutputSeparately(t *testing.T) {
+	sh := requireSh(t)
+	script := `printf '\033[31mout-red\033[0m\tline\n'; printf 'err line\n' >&2; exit 3`
+	var stdout, stderr bytes.Buffer
+	res := ExecuteWith([]string{sh, "-c", script}, nil, &stdout, &stderr)
+
+	if res.ExitCode != 3 {
+		t.Fatalf("ExitCode = %d, want 3", res.ExitCode)
+	}
+	if res.Stdout != "out-red\tline\n" {
+		t.Fatalf("res.Stdout = %q, want %q", res.Stdout, "out-red\tline\n")
+	}
+	if res.Stderr != "err line\n" {
+		t.Fatalf("res.Stderr = %q, want %q", res.Stderr, "err line\n")
+	}
+	if !strings.Contains(stdout.String(), "\x1b[31mout-red\x1b[0m\tline\n") {
+		t.Fatalf("streamed stdout lost raw formatting: %q", stdout.String())
+	}
+	if stderr.String() != "err line\n" {
+		t.Fatalf("streamed stderr = %q, want %q", stderr.String(), "err line\n")
+	}
+}
+
+func TestExecuteCapturesEmptyOutputs(t *testing.T) {
+	sh := requireSh(t)
+	var stdout, stderr bytes.Buffer
+	res := ExecuteWith([]string{sh, "-c", ":"}, nil, &stdout, &stderr)
+	if res.ExitCode != 0 {
+		t.Fatalf("ExitCode = %d, want 0", res.ExitCode)
+	}
+	if res.Stdout != "" || res.Stderr != "" {
+		t.Fatalf("unexpected captured output: stdout=%q stderr=%q", res.Stdout, res.Stderr)
+	}
+}

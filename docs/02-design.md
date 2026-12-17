@@ -11,7 +11,7 @@ message [options] -- <command> [args...]
    │
    ├─1─ message.Main: parse our own options (up to the first non-option arg/`--`), the remaining argv goes to the child
    │
-   ├─2─ message.ExecuteWith: exec the child, stdin/stdout/stderr inherited directly from this process (no pipes, no buffering)
+   ├─2─ message.ExecuteWith: exec the child with os.Pipe stdio; goroutines tee stdout/stderr to the caller's writers and to a tail capture (ANSI stripped)
    │       └─ also watches SIGINT/SIGTERM, forwarding them to the child; a second signal goes straight to SIGKILL
    │
    ├─3─ Result: wait for completion, compute the exit code: normal exit→ExitCode; killed by a signal→128+signal; start failure→127
@@ -32,7 +32,7 @@ All six steps are exported public functions (see §11); the CLI merely strings t
 | # | Decision | Alternative | Why |
 | --- | --- | --- | --- |
 | D1 | A standalone Go binary, `message -- cmd` | shell function / `trap` wrapper | Cross-platform (Windows has no bash trap), distributable, no need for users to change their shell config; Go cross-compiles for 6 platforms at zero cost |
-| D2 | The child **inherits** stdio, no pipe + tee | pipe and forward/cache the output ourselves | Inheriting keeps terminal behaviour, isatty detection, pipes, colours and progress bars exactly as they were; a pipe changes child behaviour (many programs turn off colour/progress when they detect a non-tty), and SIGPIPE and truncation would have to be handled too |
+| D2 | Stdio goes through **pipes + tee** (R18) | inherit stdio directly (the v0.1–v0.7 behaviour) | R18 needs the command's stdout/stderr attached to the notification; pipes are cross-platform and zero-dependency. Trade-off: programs that inspect `isatty` may disable colours or change buffering; the terminal copy is still streamed byte-for-byte and the captured copy strips ANSI. A PTY/ConPTY would preserve `isatty` but is much more complex and merges stdout/stderr |
 | D3 | Determine `Signaled()` via `ps.Sys().(syscall.WaitStatus)` for the exit code | just use `ee.ExitCode()` | `ExitCode()` returns -1 for "killed by a signal", cannot distinguish SIGKILL/SIGTERM, and has no 137/143 semantics; `WaitStatus` gives the real signal |
 | D4 | Signal forwarding: forward SIGINT/SIGTERM to the child; a **second** signal goes straight to `Kill()` | forward without escalation / don't forward | The child usually receives Ctrl-C anyway within the same process group, but forwarding covers systemd, setsid and similar cases; escalating to SIGKILL prevents "the child ignores TERM so the wrapper hangs forever" |
 | D5 | Multi-channel routing via goroutine + WaitGroup concurrency | sequential sending | The two group robots are unrelated; serial sending would double the total time; one slow/hung channel does not hold up the other |
@@ -77,12 +77,12 @@ message [options] -file <path>
 
 The responsibility boundary of `ExecuteWith(argv, stdin, stdout, stderr)`: **it only runs and measures, it does not judge success/failure semantics**; `Execute(argv)` is the shorthand that inherits `os.Stdin/Stdout/Stderr`.
 
-- `exec.Command(argv[0], argv[1:]...)`, with the three stdio slots using the reader/writer passed by the caller (nil falls back to `os.Stdin/Stdout/Stderr`);
+- `exec.Command(argv[0], argv[1:]...)`, with stdin using the reader passed by the caller (nil falls back to `os.Stdin`); stdout/stderr are connected to `os.Pipe()` and a goroutine per stream copies the pipe to both the caller's writer and a `captureWriter` (64 KiB tail buffer + ANSI stripper); a 200ms drain grace after `Wait` lets the last bytes reach both sides;
 - empty argv → `ExitCode=127` directly + `message: no command specified` (no panic);
 - start failure (`ENOENT`, `EACCES`) → return `ExitCode=127` immediately, with `message: cannot start "x": ...` printed to stderr;
 - after a successful start, `signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)`, and a goroutine forwards the signals to `cmd.Process`; `defer close(done)` guarantees the goroutine exits when the function returns (safe for a library to call repeatedly, no leak);
 - an `atomic.Bool` records whether a signal has already been forwarded once; the second one goes straight to `Kill()`;
-- once `cmd.Wait()` returns, the exit code is uniformly derived through `ExitStatus(err, ps)`; the outcome goes into a `Result` (command line, host, start/end times, exit code, signal).
+- once `cmd.Wait()` returns, the exit code is uniformly derived through `ExitStatus(err, ps)`; the outcome goes into a `Result` (command line, host, start/end times, exit code, signal, captured `Stdout` / `Stderr`).
 
 ## 5. Message model and rendering
 
@@ -98,10 +98,12 @@ type Message struct {
 	ExitCode int
 	Signal   string        // non-empty means interrupted by a signal
 	Note     string        // MESSAGE_BODY, may be empty
+	Stdout   string        // captured stdout (ANSI stripped), may be empty
+	Stderr   string        // captured stderr (ANSI stripped), may be empty
 }
 ```
 
-### 5.1 Field order (identical across all three renderings)
+### 5.1 Field order (identical across all renderings)
 
 | Order | Label | Value source | Truncation |
 | --- | --- | --- | --- |
@@ -112,16 +114,20 @@ type Message struct {
 | 5 | Exit code | `ExitCode` | — |
 | 6 | Host | `Hostname()`; the whole line is omitted if empty | 200 runes |
 | 7 | Note | `MESSAGE_BODY`; if empty the **label is kept and the value left empty** | 2000 runes |
+| 8 | `stdout:` section | `Message.Stdout`; omitted when empty; rendered as a fenced code block | whole-message 4096-byte budget, tail kept |
+| 9 | `stderr:` section | `Message.Stderr`; omitted when empty; rendered as a fenced code block | whole-message 4096-byte budget, tail kept |
 
-### 5.2 The three renderings
+### 5.2 All renderings
+
+All text-like renderings go through `notify.render.go` (`Message.renderWith`): the whole report is capped at **4096 UTF-8 bytes**, the strictest single-message limit among the five channels (WeCom markdown). Existing `Command`/`Host`/`Note` fields are trimmed first, then the remaining budget is shared between the `stdout` and `stderr` sections; long output keeps its tail with a `… [truncated]` marker. Code fences grow longer than any backtick run in the body. Discord applies the same budget to `len(content) + 1 + embedTextLen(embed)`.
 
 | Rendering | Used where | Characteristics |
 | --- | --- | --- |
 | `Text()` | `-dry-run` output, Feishu text fallback | Plain text, the title on the first line, then `Label: value` |
 | `Markdown()` | WeCom group robot (`msgtype=markdown`) | Bold title on the first line; fields as `> ` quote blocks; the command value wrapped in backticks |
 | `CardBody()` | Feishu interactive card `div.lark_md` | Bold labels; no backticks (lark_md has a different inline-code syntax) |
-| `SlackMarkdown()` | Slack incoming webhook | Slack mrkdwn: bold title `*...*`, `*Label*: value`, command wrapped in backticks, capped at 3900 runes |
-| `discordEmbed()` | Discord channel webhook | Embed with title, coloured status bar (green/orange/red) and one field per message field; values capped to fit Discord limits |
+| `SlackMarkdown()` | Slack incoming webhook | Slack mrkdwn: bold title `*...*`, `*Label*: value`, command wrapped in backticks, rendered within the shared 4096-byte budget |
+| `discordEmbed()` | Discord channel webhook | Embed with title, coloured status bar (green/orange/red) and one field per message field; values capped so the embed (plus any top-level mention `content`) fits the 4096-byte budget |
 
 The title (`Title()`) has three states:
 
@@ -210,8 +216,8 @@ print all errors after sorting them as strings
 
 | Case | Behaviour |
 | --- | --- |
-| Command output is huge | Irrelevant to `message`: stdio is inherited and never passes through this process's memory |
-| Command is an interactive TUI | stdio is inherited and the TUI works normally; the terminal is occupied by the TUI until it ends, and the push happens after that |
+| Command output is huge | Streamed to the terminal and only the last 64 KiB per stream is buffered per capture; the notification keeps only what fits the 4096-byte budget (tail + truncation marker) |
+| Command is an interactive TUI | stdout/stderr are pipes now, so programs that require a real terminal may behave differently; the terminal copy is streamed unchanged and the push happens after the command ends |
 | User presses Ctrl-C | The child receives SIGINT; if it ignores it, the second Ctrl-C makes `message` send SIGKILL |
 | The child calls `setpgid` and forms its own process group | The forwarding logic ensures it still receives the signal (this is the point of D4) |
 | `MESSAGE_BODY` contains newlines | They enter the message as-is (multi-line note), truncated only when beyond 2000 runes |
@@ -229,12 +235,15 @@ print all errors after sorting them as strings
 | `-file` with unsupported channels | Feishu/DingTalk/Slack print `message: file delivery skipped <Channel>(<redacted>): ... not supported`, do not make requests, and do not count as delivered; a mixed configuration still succeeds if at least one supporting channel succeeds |
 | `-file` for a WeCom file over 20 MiB | Rejected before upload with the 20 MiB limit error; considered a failure of that supporting channel |
 | `-file -dry-run` | Prints the file name/size per supporting channel and the unsupported reason per other channel; no file content is read, no network request |
+| Command output contains ANSI escapes / backticks / non-UTF-8 bytes | Terminal still receives the original bytes; captured copy strips complete ANSI sequences, preserves other text, converts invalid UTF-8 to U+FFFD when slicing, and protects code fences with a longer fence when backticks appear |
+| Mention prefix plus long output | Slack/Feishu/DingTalk include mention tokens inside the 4096-byte render budget; Discord subtracts the top-level `content` length from its embed budget |
 
 ## 10. Test strategy
 
 - `notify`: `httptest` stands up a fake webhook, asserting the request body (`msgtype`, markdown content, card header), the error-code branches, the Feishu card→text fallback (asserting two requests), DingTalk signing/timestamp/errcode, Slack `ok` assertion, Discord embed/2xx/error JSON, prefix parsing for all five channels, and that `Redacted` does not leak;
 - root package `message`: `ExecuteWith`'s exit code/start failure/empty argv, `Report`'s field mapping, `SendAll`'s index alignment, `PrintDryRun`'s dual-channel rendering, the quoting cases of `JoinCommand/ShellQuote` (spaces, empty string, single quote, shell metacharacters);
 - `cmd/message`: only tests the CLI wiring — `-version`, `-h`, no command, unknown option, arguments after `--` belonging to the child, exit-code passthrough, `-dry-run` output of the dual-channel rendering (buffers instead of real stdio, no network);
+- captured output: `capture_test.go` covers ANSI stripping across writes, a stray ESC, the 64 KiB tail buffer and UTF-8-safe slicing; `exec_test.go` checks stdout/stderr are captured separately while the terminal writers still see the original bytes; `notify/render_test.go` covers code blocks, empty-stream omission, tail truncation, UTF-8 safety, fence escaping, the huge-prefix guard and all five channel payloads;
 - CI runs `gofmt -l` + `go vet` + `go test -race`;
 - end to end: `-dry-run` verifies rendering; real webhooks are for users to test themselves (the repository stores no token);
 - importability: a temporary module `replace`s this repository, then after `go build` calls `Execute/Report/SendAll/notify.ParseRobots` (verifying that `internal/` is gone and the exported surface is sufficient);
@@ -255,6 +264,7 @@ message/
 │       └── main_test.go   # CLI-level tests (flag/help/--/exit code/dry-run)
 ├── message.go             # package message: Version, usageText, Main (CLI orchestration, -d/-ps/-status/-kill)
 ├── exec.go                # Result, Execute/ExecuteWith, ExitStatus, Hostname
+├── capture.go             # OutputCaptureLimit, captureWriter, ansiStripper
 ├── shell.go               # JoinCommand, ShellQuote
 ├── send.go                # Report, SendAll, SendFiles, Notify, PrintDryRun, PrintFileDryRun
 ├── jobs.go                # Job registry: Job, StateDir, SaveJob/ReadJob/ListJobs, stale detection
@@ -263,9 +273,12 @@ message/
 ├── daemon.go              # spawnDaemon, daemon child env markers
 ├── daemon_unix.go         # setsid process attribute
 ├── daemon_windows.go      # detached process group / hidden window attributes
+├── capture_test.go        # Captured output / ANSI stripping tests
 ├── jobs_test.go           # Job registry unit tests
 ├── notify/                # public notification package: model/rendering/parsing/protocol (was internal/notify)
 │   ├── notify.go           # model, ParseRobots, HTTP transport, redaction
+│   ├── render.go           # unified 4096-byte renderer, output code blocks, field trimming
+│   ├── render_test.go      # rendering and per-channel payload size tests
 │   ├── wecom.go
 │   ├── feishu.go
 │   ├── dingtalk.go         # DingTalk markdown + optional HMAC-SHA256 signing
@@ -286,8 +299,8 @@ Dependency direction: `cmd/message` → `message` → `notify`; none of them imp
 | Function / type | Purpose | Typical use |
 | --- | --- | --- |
 | `Version` | version string, overridden by `-ldflags -X` | `message --version` |
-| `Execute(argv)` / `ExecuteWith(argv, stdin, stdout, stderr)` | execute and time, returning a `Result` | just "run + duration + exit code" |
-| `Result` (`Duration()`, `Succeeded()`) | the outcome of one execution | custom judgement/persistence |
+| `Execute(argv)` / `ExecuteWith(argv, stdin, stdout, stderr)` | execute, time and capture stdout/stderr, returning a `Result` | just "run + duration + exit code + captured output" |
+| `Result` (`Duration()`, `Succeeded()`, `Stdout`, `Stderr`) | the outcome of one execution, including captured output | custom judgement/persistence |
 | `ExitStatus(err, ps)` | fold a `Wait` error into an exit code and signal name | reuse the folding when reusing your own execution logic |
 | `Hostname()` | hostname (empty when unavailable) | assembling self-check info |
 | `JoinCommand(argv)` / `ShellQuote(s)` | restore a directly pasteable shell command line | logs, alert text |
@@ -400,9 +413,17 @@ The matrix is deliberately encoded in `Endpoint.SupportsFile()` / `FileSupportEr
 | WeCom | Markdown message first; when mentions are configured, a second `msgtype=text` message is posted with `Reminder: <title>` in `content`, user IDs/`@all` in `mentioned_list`, and Chinese mobile numbers in `mentioned_mobile_list`. |
 | Feishu | Card `lark_md` body is prefixed with `<at id=target></at>` (`all` → `<at id=all></at>`); the text fallback is prefixed with `<at user_id="target">name</at>` (`all` displays `All`). |
 | DingTalk | Markdown `text` gets a trailing `\n\n@target @all` line, and the payload's top-level `at` object carries `atMobiles`, `atUserIds`, `isAtAll`. |
-| Slack | The message text is prefixed with mention tokens (`all`/`channel` → `<!channel>`, `here`/`everyone` → `<!here>`/`<!everyone>`, user ID → `<@ID>`) and truncated with `limit(..., 3900)`. |
+| Slack | The message text is prefixed with mention tokens (`all`/`channel` → `<!channel>`, `here`/`everyone` → `<!here>`/`<!everyone>`, user ID → `<@ID>`) and rendered within the shared 4096-byte budget. |
 | Discord | Top-level `content` gets `<@ID>`, `<@&role>`, `@here` or `@everyone`; `allowed_mentions` restricts parsing to the configured users/roles/`everyone`; embeds are unchanged. |
 
 - Mentions are applied only to command-completion notifications, including `-d` background jobs; `-file` ignores them.
 - `-dry-run` prints a `mentions: a, b` line per endpoint and, for WeCom, a preview of the extra reminder text; no network requests are made and no secret is printed.
 - Trade-offs: reusing the prefix keeps configuration and the zero-dependency rule; WeCom needs a second message because its markdown payload has no mention fields (if the markdown succeeds but the reminder text fails, the channel reports failure); Discord uses `content` because mentions inside embeds do not notify; target validation is intentionally strict for Slack/Discord to catch usernames pasted where IDs are required.
+
+## 15. Captured stdout/stderr (R18)
+
+- **Capture path**: `ExecuteWith` connects stdout/stderr to OS pipes and copies each through a goroutine to an `io.MultiWriter` — the caller's terminal writer (original bytes, no rewrite) and a `captureWriter` (ANSI stripper + 64 KiB tail ring). `Result.Stdout`/`Result.Stderr` are exposed; `Report` copies them into `notify.Message`.
+- **Format preservation**: the captured text keeps bytes/newlines/spaces/indentation; only complete ANSI control sequences are stripped from the captured copy (the terminal copy is untouched). Missing stream content is omitted from the notification (no empty `stdout:`/`stderr:` block); both present streams are rendered as separate fenced code blocks after the `Note` field.
+- **Single-message cap**: channel limits differ — WeCom markdown is 4096 UTF-8 bytes, Feishu interactive cards/messages, DingTalk markdown, Slack text and Discord embeds have their own limits. Rendering uniformly targets **4096 UTF-8 bytes** for the whole message (the strictest), subtracting mention prefixes and Discord `content`. Long output keeps the tail + `… [truncated]`, and `Command`/`Host`/`Note` may be trimmed first. No multi-message splitting.
+- **Tests**: `capture_test.go`, `exec_test.go`, `send_test.go`, `notify/render_test.go`.
+

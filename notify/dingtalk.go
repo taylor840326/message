@@ -119,11 +119,12 @@ func (e Endpoint) sendDingTalk(ctx context.Context, m Message) error {
 
 	p := dingTalkPayload{MsgType: "markdown"}
 	p.Markdown.Title = limit(m.Title(), 64)
-	p.Markdown.Text = m.Markdown()
+	suffix := ""
 	if len(e.Mentions) > 0 {
-		p.Markdown.Text += "\n\n" + dingTalkMentionText(e.Mentions)
+		suffix = "\n\n" + dingTalkMentionText(e.Mentions)
 		p.At = dingTalkMentionAt(e.Mentions)
 	}
+	p.Markdown.Text = m.render(styleMarkdown, "", suffix, MaxMessageBytes)
 
 	body, err := json.Marshal(p)
 	if err != nil {

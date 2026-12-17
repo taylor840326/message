@@ -12,13 +12,14 @@
 │                      main() → os.Exit(run(...))                      │
 │         run 把 args 与 stdin/stdout/stderr 交给 message.Main         │
 └───────┬──────────────────────────┬───────────────────────────────────┘
-        │ os/exec（stdio 继承）    │ 调用
+        │ os/exec（管道 + tee）    │ 调用
         ▼                          ▼
 ┌───────────────┐        ┌──────────────────────────────────────────────┐
 │ 被包装的命令   │        │              notify（公开库）                │
 │ 任意程序       │        │  ParseRobots → []Endpoint                    │
-│ stdin/stdout/  │        │  Message.Text()/Markdown()/CardBody()        │
-│ stderr 直连终端│        │  Endpoint.Send(ctx)                          │
+│ stdin；stdout/ │        │  Message.Text()/Markdown()/CardBody()        │
+│ stderr → 管道  │        │  Endpoint.Send(ctx)                          │
+│ → 终端 + 捕获  │        │                                              │
 └───────────────┘        └───────┬───────────────────────┬──────────────┘
                                  ▼                       ▼
    ┌──────────────┬──────────────┬──────────────┬──────────────┬──────────────┐
@@ -38,7 +39,7 @@ message/
 │       ├── main.go              # package main：main() → os.Exit(run(...))，run 转发给 message.Main
 │       └── main_test.go         # CLI 级测试：flag/help/--/退出码/dry-run
 ├── message.go                   # package message：Version、usageText、Main（CLI 编排）
-├── exec.go                      # Result、Execute/ExecuteWith、ExitStatus、Hostname
+├── exec.go                      # Result、Execute/ExecuteWith、ExitStatus、Hostname、管道捕获
 ├── shell.go                     # JoinCommand、ShellQuote
 ├── send.go                      # Report、SendAll、SendFiles、Notify、PrintDryRun、PrintFileDryRun
 ├── jobs.go                      # 任务登记表（StateDir、SaveJob/ReadJob/ListJobs、stale 检测）
@@ -47,6 +48,8 @@ message/
 ├── daemon.go                    # spawnDaemon、后台子进程环境标记
 ├── daemon_unix.go               # setsid 属性
 ├── daemon_windows.go            # detached 进程组 / 隐藏窗口属性
+├── capture.go                   # stdout/stderr 管道捕获、ANSI 剥离、每流 64 KiB 尾部上限
+├── capture_test.go              # 捕获、ANSI 剥离、UTF-8 与尾部测试
 ├── jobs_test.go                 # 任务登记表单测
 ├── shell_test.go                # JoinCommand/ShellQuote 单测
 ├── exec_test.go                 # 执行器：退出码、启动失败、空 argv
@@ -58,6 +61,8 @@ message/
 │   ├── dingtalk.go              # 钉钉 markdown + 可选 HMAC-SHA256 加签
 │   ├── slack.go                 # Slack mrkdwn Incoming Webhook
 │   ├── discord.go               # Discord embed 频道 Webhook + multipart 文件上传
+│   ├── render.go                # 共享渲染器、4096 字节预算、字段裁剪、输出代码块
+│   ├── render_test.go           # 输出渲染/截断与各渠道 payload 上限测试
 │   ├── file.go                  # File、Endpoint.SendFile/SupportsFile/FileSupportError
 │   ├── file_test.go             # 文件上传协议/校验测试
 │   ├── mentions_test.go         # @ 提醒解析/payload 测试
@@ -86,6 +91,8 @@ type Result struct {                // 一次命令执行的结果
 	End      time.Time
 	ExitCode int
 	Signal   string
+	Stdout   string // 捕获的 stdout 尾部（已剥离 ANSI，<= 64 KiB）
+	Stderr   string // 捕获的 stderr 尾部（已剥离 ANSI，<= 64 KiB）
 }
 func (r Result) Duration() time.Duration
 func (r Result) Succeeded() bool
@@ -119,6 +126,8 @@ type Message struct {               // 一次命令执行的完整结果
 	ExitCode int
 	Signal   string
 	Note     string
+	Stdout   string
+	Stderr   string
 }
 ```
 
@@ -126,6 +135,8 @@ type Message struct {               // 一次命令执行的完整结果
 - `Endpoint.Key` 保存裸 key/token、`token:secret`（钉钉）或完整 webhook URL，由 `webhookURL()` 归一；钉钉加签在其发送器内处理，Slack/Discord 在解析时就要求完整 URL；
 - `Endpoint.Mentions` 保存从 `<channel>@<target>[+<target>]:<value>`（或 JSON 键形式）解析并归一化的提醒目标；`ParseRobots` 通过 `normalizeMentionTarget` 按渠道校验目标、拒绝非法值，并对同一渠道+key 的重复片段合并去重提醒列表；
 - `Message` 是不可变的 DTO：`Send` 只读，所有渲染方法（Text/Markdown/CardBody 以及 SlackMarkdown/discordEmbed）都由同一个 `fields()` 派生，保证所有渠道与 dry-run 看到的是同一份事实。
+- `Result.Stdout`/`Stderr` 与 `Message.Stdout`/`Stderr` 保存捕获尾部（每流最多 64 KiB，已剥离 ANSI 控制序列，非法 UTF-8 替换为 U+FFFD）。每条发出的消息把非空流渲染为独立的 `stdout:` / `stderr:` 围栏代码块：保留原有换行、空格与缩进，需要截断时保留尾部，并用 `… [truncated]` 标记被截部分。
+- 消息大小统一受 `notify.MaxMessageBytes = 4096` UTF-8 字节约束（最严厉的渠道限制，企业微信 markdown）。`notify/render.go` 为输出代码块预留空间，必要时裁剪/拟合现有字段（`Command`/`Host`/`Note`），把剩余预算在 stdout 与 stderr 之间分配以保留两边尾部，按输出中最长反引号连续段加长围栏，并用最终前缀字节守卫防止 mention 前缀撑破预算。Discord 在顶层 mention content 与 embed 之间共享同一预算（`embedTextLen` <= 4096 - len(content) - 1）。消息不会拆分成多条推送。
 - `File` 是文件上传的对应模型：`Path` 必填，`Name` 缺省取 `filepath.Base(Path)`，`Size` 在 `os.Stat` 校验普通文件时填充。`SupportsFile()` 仅对企业微信与 Discord 为 true；`FileSupportError()` 给其他渠道返回明确原因，`SendFile` 对不支持的端点直接拒绝、不发请求。
 
 任务登记表（根包）：
@@ -159,9 +170,10 @@ func ProcessAlive(pid int) bool
 ```
 shell          message               子进程              notify             webhook
   │  message -- make -j8 │              │                  │                  │
-  ├──────────────────────►│ exec.Start   │                  │                  │
+  ├──────────────────────►│ exec.Start：stdout/stderr 各一个 os.Pipe
   │                       ├─────────────►│                  │                  │
-  │      (stdio 直连，输出直接到终端)     │                  │                  │
+  │  （每条流一个 goroutine，把原始字节 tee 到终端 writer 与有上限的
+  │    ANSI 剥离捕获器）
   │                       │  Wait()      │                  │                  │
   │                       │◄─────────────┤ exit 0           │                  │
   │                       ├─ ParseRobots ────────────────►  │                  │
@@ -169,6 +181,8 @@ shell          message               子进程              notify             w
   │                       │              │                  │◄──── 200 ok ─────┤
   │◄────── exit 0 ────────┤              │                  │                  │
 ```
+
+stdout 与 stderr 使用独立 `os.Pipe`，保证两条流可区分；终端仍收到原始输出，同时每条流的捕获尾部（最多 64 KiB、已剥离 ANSI）随通知附带。`Wait` 后执行器最多等待 200ms 让管道拷贝 goroutine 排空；捕获失败被忽略，绝不改变子命令退出码。由于子进程看到的是管道而非 TTY，依赖 `isatty` 的程序可能关闭颜色或改变缓冲行为。
 
 ### 4.2 推送失败
 
@@ -236,6 +250,19 @@ worker 收到 SIGTERM → 信号转发器转发给子进程 → WaitStatus
 
 `-kill` 不执行命令，在 `-file` 之后检查（`-file` 会将其视为冲突参数拒绝）。发信号是异步的：成功仅表示信号已发出，不表示任务已经结束。拒绝情况退出 `1`；参数冲突与位置参数退出 `2`。
 
+### 4.7 输出渲染与大小预算
+
+```
+捕获的 stdout/stderr（64 KiB 尾部、无 ANSI、合法 UTF-8）
+  → fields() + 为输出代码块预留 512 字节
+  → stdout/stderr 渲染为独立围栏代码块（裁剪时保留尾部）
+  → 仍超过 4096 字节：裁剪 Command/Host/Note、收缩输出尾部，
+    每处裁剪标记 "... [truncated]"，最后执行前缀字节守卫
+  → 渠道 payload 保持在 4096 字节统一预算内（不拆分消息）
+```
+
+`PrintDryRun` 使用同一渲染器，因此 dry-run 与真实推送展示相同的输出段落和截断行为。
+
 ## 5. 错误模型
 
 | 层 | 错误来源 | 处理方式 | 对用户可见性 |
@@ -246,6 +273,8 @@ worker 收到 SIGTERM → 信号转发器转发给子进程 → WaitStatus
 | 配置层 | `MESSAGE_ROBOT` 非法 | 打印后跳过推送，退出码不变 | stderr |
 | 传输层 | HTTP 非 200 / 业务 errcode / 超时 | 聚合并排序打印，退出码不变 | stderr |
 | 渲染层 | JSON 编码失败 | 基本不可能（纯结构体）；失败计入该渠道错误 | stderr |
+| 输出捕获层 | 每流输出超 64 KiB / ANSI 控制序列 / 非法 UTF-8 / 管道读取错误 | 仅保留尾部、剥离 ANSI、非法字节替换为 U+FFFD；捕获错误忽略 | 消息体（捕获尾部） |
+| 消息大小层 | 渲染后消息将超过 4096 字节统一预算 | 预留输出空间、裁剪 Command/Host/Note、保留两条输出尾部、加截断标记、最终前缀守卫；绝不拆成多条消息 | 消息体 |
 | 任务登记层 | 状态目录不可写 / 记录写入失败 | 打印到 stderr，命令继续执行；`-ps`/`-status` 返回 `1` | stderr |
 | 后台层 | `-d` 启动 worker 失败 | 打印 `message: cannot start in background: ...`，退出 `1` | stderr |
 | 文件层 | 路径不存在/为目录/未设置 `MESSAGE_ROBOT`/`-file` 参数冲突 | 明确报错退出 `1`（参数冲突退出 `2`）；不支持渠道跳过并给出原因 | stderr |
@@ -265,6 +294,7 @@ worker 收到 SIGTERM → 信号转发器转发给子进程 → WaitStatus
 | @ 目标填错 | 把用户名当 ID/手机号粘贴，或格式错误导致提醒无人收到 | 解析阶段按渠道校验目标（Slack/Discord ID 形式、拒绝空值与空白）；`MESSAGE_ROBOT` 非法时报错并跳过推送 |
 | 任务记录与后台日志 | 命令行、输出与通知内容落盘 | 状态目录 `0700`、文件 `0600`；token 只存在于 `MESSAGE_ROBOT`，不会写入任务记录或日志（dry-run 渲染的内容本身不含 token） |
 | 上传文件内容 | 文件内容或 Webhook URL 误入日志/输出 | `-dry-run` 只打印文件名与大小、不打印内容；上传错误/跳过行经 `Endpoint.Redacted()`；只读取显式 `-file` 路径 |
+| 捕获的命令输出 | 被包装命令打印的密钥进入聊天群；无上限输出可能耗尽内存 | 捕获有上限（每流 64 KiB），剥离 ANSI 并净化 UTF-8；仅推送最后约 4096 字节预算；输出不写入任务记录；操作者应避免向 stdout/stderr 打印凭据 |
 
 ## 7. 构建与发布架构
 
@@ -304,6 +334,8 @@ worker 收到 SIGTERM → 信号转发器转发给子进程 → WaitStatus
 5. README/docs：环境变量写法与协议说明。
 
 新增消息字段：在 `Message` 加字段 → `fields()` 插入位置 → 三种渲染自动生效 → 补渲染单测。**不要**在 `wecom.go`/`feishu.go` 里各自拼字段，否则三种渲染会漂移。
+
+新增或修改渲染段落/大小规则：在 `notify/render.go` 的共享引擎（`renderWith`、`formatOutputSection`、字段拟合）中扩展，并在 `notify/render_test.go` 覆盖；所有通知样式与 dry-run 都走同一套 4096 字节预算和截断辅助函数。
 
 新增 CLI 选项：`message.Main` 里 `fs.Bool/Duration`（`cmd/message` 只接线，不放 flag），注意保持「解析到第一个非选项参数即停止」的行为（设计 D11）。
 
@@ -456,3 +488,11 @@ worker 收到 SIGTERM → 信号转发器转发给子进程 → WaitStatus
 | 产物校验 | `gh release download v0.7.0 --repo taylor840326/message` 后 `shasum -a 256 -c checksums.txt` | 6 个文件全 `OK` |
 | 版本注入 | `./message-v0.7.0-darwin-arm64 -version` | `message v0.7.0` |
 | `-kill` 冒烟 | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo ./message-v0.7.0-darwin-arm64 -d -dry-run -- sh -c 'echo kill-smoke; sleep 20; echo after'` 后 `-kill <job>` | 打印 `message: sent termination signal to job <job>`；`-status` 显示 `failed`、退出码 `143`、signal `terminated`；`-kill 999999` 打印 `not found` 并退出 `1` |
+
+### 9.15 通知中附带捕获的 stdout/stderr（R18，下一版本发布前本地验证）
+
+| 检查项 | 命令 / 运行 | 结果 |
+| --- | --- | --- |
+| 格式 / vet / race 测试 | `gofmt -l . && go vet ./... && go test -race ./...` | `gofmt` 无输出；vet 通过；3 个包全通过，含新增捕获/渲染测试（ANSI 剥离、64 KiB 尾部上限、UTF-8 边界、反引号围栏、五渠道长字段与提醒下的 4096 字节预算、Discord embed 预算） |
+| 交叉编译 | `GOOS=linux go build ./...` / `GOOS=windows go build ./...` | 通过 |
+| dry-run E2E | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo message -dry-run -- sh -c 'printf "out line 1\n  indented\n"; printf "err line\033[31m red\033[0m\n" >&2; exit 7'` | 退出码 `7`；独立 `stdout:` / `stderr:` 围栏代码块保留缩进；ANSI 颜色被剥离（`err line red`）；dry-run 退出码不变 |

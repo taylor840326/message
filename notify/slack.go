@@ -8,18 +8,10 @@ import (
 )
 
 // SlackMarkdown renders the message using Slack's mrkdwn dialect: *bold*
-// instead of **bold**, with the command wrapped in inline code.
+// instead of **bold**, with the command wrapped in inline code. The whole
+// rendering is kept within MaxMessageBytes UTF-8 bytes.
 func (m Message) SlackMarkdown() string {
-	var b strings.Builder
-	b.WriteString("*" + m.Title() + "*\n")
-	for _, f := range m.fields() {
-		if f.label == "Command" {
-			fmt.Fprintf(&b, "*%s*: `%s`\n", f.label, f.value)
-			continue
-		}
-		fmt.Fprintf(&b, "*%s*: %s\n", f.label, f.value)
-	}
-	return limit(strings.TrimRight(b.String(), "\n"), 3900)
+	return m.render(styleSlack, "", "", MaxMessageBytes)
 }
 
 func slackMentionTokens(mentions []string) []string {
@@ -38,10 +30,11 @@ func slackMentionTokens(mentions []string) []string {
 }
 
 func (e Endpoint) sendSlack(ctx context.Context, m Message) error {
-	text := m.SlackMarkdown()
+	prefix := ""
 	if len(e.Mentions) > 0 {
-		text = limit(strings.Join(slackMentionTokens(e.Mentions), " ")+"\n"+text, 3900)
+		prefix = strings.Join(slackMentionTokens(e.Mentions), " ") + "\n"
 	}
+	text := m.render(styleSlack, prefix, "", MaxMessageBytes)
 	body, err := json.Marshal(map[string]string{"text": text})
 	if err != nil {
 		return fmt.Errorf("encoding the Slack payload failed: %w", err)

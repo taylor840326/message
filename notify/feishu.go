@@ -42,10 +42,11 @@ func (m Message) feishuCardFor(mentions []string) map[string]any {
 	case !m.Succeeded():
 		template = "red"
 	}
-	content := m.CardBody()
-	if prefix := feishuCardMentions(mentions); prefix != "" {
-		content = prefix + "\n" + content
+	prefix := ""
+	if p := feishuCardMentions(mentions); p != "" {
+		prefix = p + "\n"
 	}
+	content := m.render(styleCard, prefix, "", MaxMessageBytes)
 	return map[string]any{
 		"config": map[string]any{"wide_screen_mode": true},
 		"header": map[string]any{
@@ -110,10 +111,11 @@ func (e Endpoint) sendFeishu(ctx context.Context, m Message) error {
 
 	// A custom-bot app that has card messages switched off rejects the card but
 	// still accepts plain text, so fall back rather than losing the report.
-	text := m.Text()
-	if prefix := feishuTextMentions(e.Mentions); prefix != "" {
-		text = prefix + "\n" + text
+	textPrefix := ""
+	if p := feishuTextMentions(e.Mentions); p != "" {
+		textPrefix = p + "\n"
 	}
+	text := m.render(styleText, textPrefix, "", MaxMessageBytes)
 	textBody, merr := json.Marshal(map[string]any{
 		"msg_type": "text",
 		"content":  map[string]string{"text": text},

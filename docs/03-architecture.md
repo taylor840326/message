@@ -12,13 +12,14 @@ This document answers "how the code is organized, how it is extended, and how it
 │                       main() → os.Exit(run(...))                       │
 │         run hands args and stdin/stdout/stderr to message.Main         │
 └───────┬─────────────────────────────┬──────────────────────────────────┘
-        │ os/exec (stdio inherited)   │ calls
+        │ os/exec (pipes + tee)       │ calls
         ▼                             ▼
 ┌───────────────────┐     ┌──────────────────────────────────────────────┐
 │  wrapped command  │     │           notify (public library)            │
 │    any program    │     │ ParseRobots → []Endpoint                     │
-│   stdin/stdout/   │     │ Message.Text()/Markdown()/CardBody()         │
-│ stderr → terminal │     │ Endpoint.Send(ctx)                           │
+│  stdin; stdout/   │     │ Message.Text()/Markdown()/CardBody()         │
+│ stderr → pipes →  │     │ Endpoint.Send(ctx)                           │
+│ terminal + capture│     │                                              │
 └───────────────────┘     └──────────┬───────────────────────┬───────────┘
                                      ▼                       ▼
         ┌───────────────┬───────────────┬───────────────┬───────────────┐
@@ -40,7 +41,7 @@ message/
 │       ├── main.go              # package main: main() → os.Exit(run(...)); run forwards to message.Main
 │       └── main_test.go         # CLI-level tests: flag/help/--/exit code/dry-run
 ├── message.go                   # package message: Version, usageText, Main (CLI orchestration)
-├── exec.go                      # Result, Execute/ExecuteWith, ExitStatus, Hostname
+├── exec.go                      # Result, Execute/ExecuteWith, ExitStatus, Hostname, pipe capture
 ├── shell.go                     # JoinCommand, ShellQuote
 ├── send.go                      # Report, SendAll, SendFiles, Notify, PrintDryRun, PrintFileDryRun
 ├── jobs.go                      # Job registry (StateDir, SaveJob/ReadJob/ListJobs, stale detection)
@@ -49,6 +50,8 @@ message/
 ├── daemon.go                    # spawnDaemon, daemon child env markers
 ├── daemon_unix.go               # setsid attribute
 ├── daemon_windows.go            # detached process group / hidden window attributes
+├── capture.go                   # stdout/stderr pipe capture, ANSI stripping, 64 KiB tail caps
+├── capture_test.go              # capture, ANSI stripping, UTF-8 and tail tests
 ├── jobs_test.go                 # job registry unit tests
 ├── shell_test.go                # JoinCommand/ShellQuote unit tests
 ├── exec_test.go                 # executor: exit codes, start failure, empty argv
@@ -60,6 +63,8 @@ message/
 │   ├── dingtalk.go              # DingTalk markdown + optional HMAC-SHA256 signing
 │   ├── slack.go                 # Slack mrkdwn incoming webhook
 │   ├── discord.go               # Discord embed channel webhook + multipart file upload
+│   ├── render.go                # shared renderer, 4096-byte budget, field fit, output blocks
+│   ├── render_test.go           # output rendering/truncation and channel payload limit tests
 │   ├── file.go                 # File, Endpoint.SendFile/SupportsFile/FileSupportError
 │   ├── file_test.go            # file upload protocol/validation tests
 │   ├── mentions_test.go        # @-mention parsing/validation/payload tests
@@ -89,6 +94,8 @@ type Result struct {                // outcome of one command execution
 	End      time.Time
 	ExitCode int
 	Signal   string
+	Stdout   string // captured stdout tail (ANSI stripped, <= 64 KiB)
+	Stderr   string // captured stderr tail (ANSI stripped, <= 64 KiB)
 }
 func (r Result) Duration() time.Duration
 func (r Result) Succeeded() bool
@@ -122,6 +129,8 @@ type Message struct {               // complete result of one command execution
 	ExitCode int
 	Signal   string
 	Note     string
+	Stdout   string
+	Stderr   string
 }
 ```
 
@@ -129,6 +138,8 @@ type Message struct {               // complete result of one command execution
 - `Endpoint.Key` holds a bare key/token, a `token:secret` pair (DingTalk), or a full webhook URL, normalized by `webhookURL()`; DingTalk signing is applied in its own sender, and Slack/Discord require a full URL at parse time.
 - `Endpoint.Mentions` holds normalized reminder targets parsed from `<channel>@<target>[+<target>]:<value>` (or the JSON key form). `ParseRobots` validates targets per channel via `normalizeMentionTarget`, rejects invalid values, and merges/de-duplicates mentions for duplicate channel+key fragments.
 - `Message` is an immutable DTO: `Send` only reads it, and every rendering method (Text/Markdown/CardBody plus SlackMarkdown/discordEmbed) derives from the same `fields()`, guaranteeing that all channels and dry-run see the same facts.
+- `Result.Stdout`/`Stderr` and `Message.Stdout`/`Stderr` carry the captured tails (at most 64 KiB per stream, ANSI escape sequences stripped, invalid UTF-8 replaced with U+FFFD). Every outgoing message renders non-empty streams as separate fenced `stdout:` / `stderr:` blocks: original line breaks, spaces and indentation are preserved, the tail is kept when truncation is needed, and `… [truncated]` marks any cut output.
+- Message size is bounded by one shared budget, `notify.MaxMessageBytes = 4096` UTF-8 bytes (the strictest channel limit, WeCom markdown). `notify/render.go` reserves room for the output blocks, fits/trims existing fields (`Command`/`Host`/`Note`) when necessary, splits the remaining budget between stdout and stderr so both tails survive, extends the backtick fence past any run of backticks in the output, and applies a final prefix-bytes guard so mention prefixes cannot push a message over budget. Discord shares the same budget between top-level mention content and the embed (`embedTextLen` <= 4096 - len(content) - 1). Messages are never split into multiple pushes.
 - `File` is the file-upload counterpart: `Path` is required, `Name` defaults to `filepath.Base(Path)`, and `Size` is filled from `os.Stat` while validating that the path is a regular file. `SupportsFile()` is true only for WeCom and Discord; `FileSupportError()` returns the explicit reason for every other channel, and `SendFile` refuses unsupported endpoints without making a request.
 
 Job registry (root package):
@@ -162,9 +173,10 @@ On-disk layout: `<StateDir>/jobs/<pid>.json` (atomic rename; directory `0700`, f
 ```
 shell             message         child process       notify            webhook
   │ message -- make -j8 │
-  ├────────────────────►│ exec.Start
+  ├────────────────────►│ exec.Start: os.Pipe for stdout and stderr
                         ├──────────────►│
-  │ (stdio inherited, output goes straight to the terminal)
+  │ (one goroutine per stream tees raw bytes to the terminal writer and to the
+  │  bounded ANSI-stripping capture)
                         │ Wait()        │
                         │◄─────────────┤ exit 0             │
                         ├ ParseRobots ─────────────────────►│
@@ -172,6 +184,8 @@ shell             message         child process       notify            webhook
                         │               │                   │◄──── 200 ok ──┤
   │◄─────── exit 0 ─────┤               │                   │               │
 ```
+
+Stdout and stderr use separate `os.Pipe`s so the two streams remain distinguishable; the terminal still receives the raw output while each stream's captured tail (max 64 KiB, ANSI-stripped) is attached to the notification. After `Wait` the executor waits at most 200 ms for the pipe-copy goroutines to drain; capture failures are ignored and never alter the child's exit code. Because the child sees pipes rather than a TTY, `isatty`-sensitive programs may disable colors or change buffering.
 
 ### 4.2 Push failure
 
@@ -239,6 +253,19 @@ worker receives SIGTERM → signal forwarder forwards to child → WaitStatus
 
 `-kill` never runs a command and is checked after `-file` (which rejects it as a conflicting flag). The signal is asynchronous: success means the signal was delivered, not that the job has already finished. Rejections are exit `1`; flag conflicts and positional arguments are exit `2`.
 
+### 4.7 Output rendering and size budget
+
+```
+captured stdout/stderr (64 KiB tail, ANSI-free, valid UTF-8)
+  → fields() + reserve 512 bytes for output blocks
+  → render stdout/stderr as separate fenced blocks (tail kept when trimming)
+  → if still > 4096 bytes: trim Command/Host/Note, shrink output tails,
+    mark every cut with "... [truncated]", apply final prefix-bytes guard
+  → channel payload within 4096-byte unified budget (no message splitting)
+```
+
+`PrintDryRun` uses the same renderer, so dry-run and real pushes show the same output sections and truncation behavior.
+
 ## 5. Error model
 
 | Layer | Error source | Handling | User visibility |
@@ -249,6 +276,8 @@ worker receives SIGTERM → signal forwarder forwards to child → WaitStatus
 | Configuration layer | invalid `MESSAGE_ROBOT` | print, then skip pushing; exit code unchanged | stderr |
 | Transport layer | HTTP non-200 / business errcode / timeout | aggregate, sort, and print; exit code unchanged | stderr |
 | Rendering layer | JSON encoding failure | virtually impossible (plain structs); failure is counted as an error for that channel | stderr |
+| Output capture layer | output over 64 KiB per stream / ANSI sequences / invalid UTF-8 / pipe read error | keep only the tail, strip ANSI sequences, replace invalid bytes with U+FFFD; capture errors are ignored | message body (captured tail) |
+| Message size layer | rendered message would exceed the 4096-byte unified budget | reserve output room, fit Command/Host/Note, keep both output tails, add the truncation marker, final prefix guard; never split into multiple messages | message body |
 | Job registry layer | state directory unwritable / record write fails | print to stderr, command still runs; `-ps`/`-status` return `1` | stderr |
 | Daemon layer | `-d` fails to spawn the worker | print `message: cannot start in background: ...`, exit `1` | stderr |
 | File layer | missing path / directory / unset `MESSAGE_ROBOT` / `-file` flag conflict | print an explicit error and exit `1` (or `2` for flag conflicts); unsupported channels are skipped with a reason | stderr |
@@ -270,6 +299,7 @@ Language policy (English-first): code comments and all user-visible strings—th
 | Wrong @-mention target | a username is pasted where an ID/mobile is required, or a malformed target silently pings nobody | targets are validated per channel at parse time (Slack/Discord ID forms, empty/whitespace rejection); invalid `MESSAGE_ROBOT` is reported and pushing is skipped |
 | Job records and daemon logs | command lines, output, and notification content on disk | state directory `0700`, files `0600`; the token exists only in `MESSAGE_ROBOT` and is never written to job records or logs (the dry-run rendering itself contains no token) |
 | File upload content | accidentally leaking file contents or webhook URLs into logs/output | `-dry-run` prints only the file name and size, never the content; upload error/skip lines use `Endpoint.Redacted()`; files are read only from the explicit `-file` path |
+| Captured command output | secrets printed by the wrapped command end up in chat rooms; unbounded output could exhaust memory | capture is bounded (64 KiB per stream), ANSI-stripped and sanitized as UTF-8; only the last ~4096-byte budget is pushed; output is never written into job records; operators should avoid printing credentials to stdout/stderr |
 
 ## 7. Build and release architecture
 
@@ -309,6 +339,8 @@ Five channels (WeCom, Feishu, DingTalk, Slack, Discord) already exist; adding an
 5. README/docs: environment-variable format and protocol description.
 
 Adding a message field: add the field to `Message` → insert it at the right position in `fields()` → all renderings pick it up automatically → add rendering unit tests. **Do not** assemble fields separately in `wecom.go`/`feishu.go`, or the three renderings will drift.
+
+Adding or changing a rendered section or size rule: extend the shared engine in `notify/render.go` (`renderWith`, `formatOutputSection`, field fitting) and cover it in `notify/render_test.go`; all notification styles and dry-run go through the same 4096-byte budget and truncation helpers.
 
 Adding a CLI option: `fs.Bool/Duration` in `message.Main` (`cmd/message` only wires things up and holds no flags), and keep the behavior "stop at the first non-option argument" (design D11).
 
@@ -462,3 +494,11 @@ The same English-first policy applies here: new code comments and user-visible s
 | Asset checksums | `gh release download v0.7.0 --repo taylor840326/message` then `shasum -a 256 -c checksums.txt` | all 6 files `OK` |
 | Version injection | `./message-v0.7.0-darwin-arm64 -version` | `message v0.7.0` |
 | Kill smoke | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo ./message-v0.7.0-darwin-arm64 -d -dry-run -- sh -c 'echo kill-smoke; sleep 20; echo after'` then `-kill <job>` | prints `message: sent termination signal to job <job>`; `-status` shows `failed`, exit code `143`, signal `terminated`; `-kill 999999` prints `not found` and exits `1` |
+
+### 9.15 Captured stdout/stderr in notifications (R18, local verification before next release)
+
+| Check | Command / run | Result |
+| --- | --- | --- |
+| Formatting / vet / race tests | `gofmt -l . && go vet ./... && go test -race ./...` | `gofmt` clean; vet pass; all 3 packages pass, including new capture/render tests (ANSI stripping, 64 KiB tail caps, UTF-8 boundaries, backtick fences, 4096-byte budget with long fields and mentions across all five channels, Discord embed budget) |
+| Cross-compile | `GOOS=linux go build ./...` / `GOOS=windows go build ./...` | pass |
+| Dry-run E2E | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo message -dry-run -- sh -c 'printf "out line 1\n  indented\n"; printf "err line\033[31m red\033[0m\n" >&2; exit 7'` | exit `7`; separate `stdout:` / `stderr:` fenced blocks preserving indentation; ANSI color stripped (`err line red`); dry-run exit code unchanged |

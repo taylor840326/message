@@ -91,13 +91,26 @@ Constraints:
 - **Reuse `MESSAGE_ROBOT`**: no new CLI parameter or credential variable; the extended prefix is still outbound-only;
 - **Zero third-party dependencies**: standard library only (no mention library).
 
+### 2.6 Additional requirements: capturing stdout/stderr into notifications (this round)
+
+| # | Additional requirement | Interpretation | Acceptance point |
+| --- | --- | --- | --- |
+| R18 | Capture the command's stdout and stderr, preserve the original text formatting as far as possible, include both streams in the pushed message, and find the strictest message-size limit across all supported channels so that long output never makes the channel reject the message | Capture is on by default with no new flag: stdout and stderr are teed through pipes to the terminal and to an in-memory tail buffer (last 64 KiB per stream); ANSI escape sequences are stripped from the captured copy, while newlines/spaces/indentation/characters are preserved. Non-empty streams are rendered as separate labelled fenced code blocks (`stdout:` / `stderr:`) after the existing fields. The whole report is rendered within **4096 UTF-8 bytes** (the smallest single-message limit among WeCom 4096-byte markdown, Feishu text, DingTalk markdown, Slack text and Discord embed); when over the limit the output keeps its tail with a `… [truncated]` marker, and existing `Command`/`Host`/`Note` fields are head-trimmed as needed. No splitting into multiple messages | `message -- sh -c 'echo out; echo err >&2'` pushes a message containing separate `stdout` and `stderr` code blocks; terminal output is still streamed; ANSI sequences are stripped only from the captured copy; overlong output keeps its tail and every channel payload stays within 4096 UTF-8 bytes; unit tests cover ANSI stripping, tail truncation, UTF-8 safety, fence escaping and all five channel payloads |
+
+Constraints:
+
+- **Pipe + tee, not PTY**: stdio goes through pipes; programs that inspect `isatty` may disable colours or change buffering, which is accepted for cross-platform simplicity and zero dependencies;
+- **Terminal output is not rewritten**: only the captured copy strips ANSI and applies truncation; the terminal still receives the original bytes;
+- **Single-message budget**: the 4096-byte cap is a hard limit for the whole notification; the output may be shortened to fit and is never split across messages;
+- **Output is untrusted text**: captured output is arbitrary command text and can contain secrets, so it is sent to the configured robots and rendered inside safe code fences.
+
 ## 3. Implicit requirements (not written by the user, but a wrapper must have them)
 
 These are the behavioural contracts of `time`-style tools; skipping them means breaking the user's script:
 
 | # | Implicit requirement | Reason |
 | --- | --- | --- |
-| I1 | The child command's stdout/stderr are passed through verbatim — not captured, not rewritten, not buffered | Otherwise `message -- cmd \| grep x` breaks, and logs get garbled |
+| I1 | The child command's stdout/stderr are streamed through to the terminal verbatim — not rewritten or buffered for the terminal copy; a separate captured copy (ANSI stripped, last 64 KiB) is attached to the notification as described in R18 | Otherwise `message -- cmd \| grep x` breaks, and logs get garbled |
 | I2 | `message`'s exit code must equal the wrapped command's exit code | Otherwise checks like `if message -- deploy; then` all become wrong |
 | I3 | When the command is killed by a signal it must be distinguishable (`128+signal`), and stated in the message | OOM / timeout kills are routine in CI; `exit 137` and `exit 1` have different causes |
 | I4 | A push failure must not affect the command's own exit code, nor hang the script | Robot outages (rate limiting, network) should not escalate into business failure; pushes need a timeout |
@@ -110,7 +123,7 @@ These are the behavioural contracts of `time`-style tools; skipping them means b
 Explicitly out of scope, so that the thin shim does not grow into a platform:
 
 - **No task scheduler**: no queueing, no retries, no auto-restart, no dependency graph; `-d` starts one background job and records it, nothing more;
-- **No general-purpose process scanner / no log collection or upload**: job tracking covers only commands started by `message`; daemon output is written to a local per-job log file (never uploaded), and those logs are not rotated (the Feishu text fallback still does not carry command output);
+- **No general-purpose process scanner / no log collection or upload**: job tracking covers only commands started by `message`; daemon output is written to a local per-job log file (never uploaded or rotated), and only the captured stdout/stderr tails (R18) are embedded in completion notifications;
 - **No multi-level notification strategy** (one message at the end only; no different groups for success vs failure);
 - **No Feishu signature verification** (robots must have "signature verification" disabled, see README); DingTalk signing is supported, but Slack/Discord interactive bots, callbacks and inbound messages are out of scope;
 - **Does not take over shell semantics**: pipes, redirections and globs are not parsed — that is the shell's job, and `message` only receives the already-expanded argv.
@@ -141,3 +154,8 @@ Every item below can be re-checked in the corresponding place in this repository
 - [ ] Malformed mention targets are rejected when `MESSAGE_ROBOT` is parsed
 - [ ] Each channel's mention payload (WeCom extra text, Feishu `<at>`, DingTalk `at`, Slack mention tokens, Discord `content` + `allowed_mentions`) is covered by unit tests
 - [ ] `message -kill <id>` terminates a running background job, the record ends `failed` with the interruption signal, and unknown/non-running/foreground jobs are rejected with exit `1`
+
+- [x] `message -- sh -c 'echo out; echo err >&2'` pushes separate `stdout` and `stderr` code blocks while still streaming both streams to the terminal
+- [x] ANSI escape sequences are stripped from the captured copy only; newlines, spaces, indentation and characters are preserved
+- [x] Overlong stdout/stderr keeps the tail with a truncation marker and every channel payload stays within 4096 UTF-8 bytes
+- [x] Captured output is covered by unit tests for ANSI stripping, tail capture, truncation, UTF-8 safety, fence escaping and all five channels

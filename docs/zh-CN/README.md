@@ -31,7 +31,7 @@ Host: builder-01
 Note: nightly build
 ```
 
-- 命令的 stdout/stderr 原样透传到终端，`message` 退出码与被包装命令一致
+- 命令的 stdout/stderr 仍原样透传到终端，同时剥离 ANSI 后的尾部以独立 `stdout:` / `stderr:` 代码块随通知发送（整条消息限制 4096 UTF-8 字节，裁剪时保留尾部并标记 `… [truncated]`）；`message` 退出码与被包装命令一致
 - 推送失败只写 stderr，不改变退出码
 - 支持渠道：企业微信、飞书、钉钉（可选加签）、Slack、Discord——全部为纯出站 HTTP POST 通知，零第三方依赖
 - 运行时零第三方依赖，单二进制；打 `v*` tag 自动发布 6 个平台产物

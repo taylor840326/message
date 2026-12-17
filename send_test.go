@@ -207,3 +207,46 @@ func TestPrintFileDryRun(t *testing.T) {
 		t.Errorf("dry-run output leaked a credential:\n%s", got)
 	}
 }
+
+func TestReportCopiesCapturedOutput(t *testing.T) {
+	res := sampleResult()
+	res.Stdout = "hello\n  indented\n"
+	res.Stderr = "warning\n"
+	msg := Report(res, "")
+
+	if msg.Stdout != res.Stdout || msg.Stderr != res.Stderr {
+		t.Fatalf("Report lost output: %+v", msg)
+	}
+	text := msg.Text()
+	for _, want := range []string{
+		"stdout:\n```\nhello\n  indented\n```",
+		"stderr:\n```\nwarning\n```",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("rendered report is missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestReportOmitsEmptyOutputSections(t *testing.T) {
+	msg := Report(sampleResult(), "")
+	if strings.Contains(msg.Text(), "stdout:") || strings.Contains(msg.Text(), "stderr:") {
+		t.Fatalf("empty output should not create sections:\n%s", msg.Text())
+	}
+}
+
+func TestPrintDryRunShowsCapturedOutput(t *testing.T) {
+	res := sampleResult()
+	res.Stdout = "build ok\n"
+	res.Stderr = "a warning\n"
+	endpoints := []notify.Endpoint{{Kind: notify.KindWeCom, Key: "demo"}}
+	var out bytes.Buffer
+	PrintDryRun(&out, endpoints, Report(res, ""))
+
+	got := out.String()
+	for _, want := range []string{"stdout:\n```\nbuild ok\n```", "stderr:\n```\na warning\n```"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("dry-run output is missing %q:\n%s", want, got)
+		}
+	}
+}

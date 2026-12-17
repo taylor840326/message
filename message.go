@@ -104,6 +104,14 @@ exit code is 0 when the file was delivered to at least one supporting channel
 and no supporting channel failed. With -kill the worker and its command
 process group receive SIGTERM (Windows: the process tree is terminated); the
 worker still records the interrupted result and reports it normally.
+
+Captured output:
+  The command's stdout and stderr are streamed to the terminal unchanged and
+  also captured (ANSI escape sequences stripped). Non-empty streams appear in
+  the notification as separate "stdout" and "stderr" code blocks. The whole
+  report is kept within 4096 UTF-8 bytes; longer output keeps its tail with a
+  truncation marker, and long Command/Note fields are trimmed as needed.
+  Capture is enabled by default; no extra option is required.
 `
 
 // Main implements the message command line: it parses args, runs the wrapped

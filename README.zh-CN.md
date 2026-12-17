@@ -9,11 +9,12 @@ $ MESSAGE_ROBOT=wecom:<key>,feishu:<token> message -- make -j8
 $ MESSAGE_ROBOT=dingtalk:<token>:<secret>,slack:<webhook-url>,discord:<webhook-url> message -- make -j8
 ```
 
-命令的输出会原样透传到终端（stdout/stderr 不截获），`message` 自身的退出码与被执行命令完全一致，因此可以直接放进脚本、CI、crontab 里，不影响原有判断逻辑。
+命令的输出会原样透传到终端，同时也会被捕获：命令结束后，stdout 与 stderr 的尾部会随通知一起推送，整条消息上限为 4096 UTF-8 字节。`message` 自身的退出码与被执行命令完全一致，因此可以直接放进脚本、CI、crontab 里，不影响原有判断逻辑。
 
 ## 特性
 
 - 命令执行完毕后推送：命令及参数、开始时间、完成时间、耗时、退出码、主机名、特殊说明
+- 默认捕获 stdout 与 stderr（捕获副本剥离 ANSI 转义序列），非空流以独立的带标签代码块写入通知；整条消息控制在 4096 UTF-8 字节内，超长保留尾部并加截断标记
 - 企业微信（markdown 消息 + 红色/绿色标题）、飞书（交互式卡片，卡片被禁用时自动回退纯文本）、钉钉（markdown 消息，可选 HMAC-SHA256 加签）、Slack（Incoming Webhook，mrkdwn）与 Discord（频道 Webhook，彩色 embed）
 - 运行时**零第三方依赖**，单个静态二进制
 - 多平台交叉编译：Linux / macOS / Windows × amd64 / arm64（GitHub Actions 打 tag 自动发布）
@@ -148,6 +149,24 @@ Note: nightly build
 
 命令失败时标题变成 `❌ Command failed (exit code N)`，飞书卡片标题变红；命令被杀掉时是 `⚠️ Command interrupted (signal: killed)`。Slack 使用 mrkdwn（`*加粗*`、反引号命令）；Discord 渲染彩色 embed（绿色成功 / 橙色中断 / 红色失败）。推送文案默认英文，渠道别名（`企业微信` / `飞书` / `钉钉`）仍可作为输入兼容。
 
+### 捕获输出
+
+命令的 stdout 与 stderr 会原样透传到终端，同时被捕获用于通知。捕获副本会剥离 ANSI 转义序列；非空流在 `Note:` 之后以带标签的独立代码块展示：
+
+````
+stdout:
+```
+make: building...
+...
+```
+stderr:
+```
+warning: ...
+```
+````
+
+整条报告上限为 **4096 UTF-8 字节**——五个渠道中单条消息最严格的限制（企业微信 markdown）。输出过长时保留尾部并加 `… [truncated]` 标记，必要时同时裁剪 `Command` / `Host` / `Note` 字段，保证消息不超限。捕获默认开启、无需参数；每个流最多在内存中保留最后 64 KiB。由于 stdout/stderr 经由管道转发，检测 TTY 的程序可能关闭颜色或改变缓冲行为；终端上的输出副本不做任何改写。
+
 ### 退出码
 
 | 场景 | 退出码 |
@@ -262,7 +281,7 @@ func main() {
 
 | API | 用途 |
 | --- | --- |
-| `message.Execute(argv)` / `ExecuteWith(...)` | 只执行并计时，返回 `Result`（退出码、信号、起止时间） |
+| `message.Execute(argv)` / `ExecuteWith(...)` | 执行并计时，返回 `Result`（退出码、信号、起止时间、捕获的 stdout/stderr） |
 | `message.Report(res, note)` | 把 `Result` 转成 `notify.Message` |
 | `message.SendAll(endpoints, msg, timeout)` | 并发推送到任意数量渠道，错误按下标对齐 |
 | `message.SendFiles(endpoints, file, timeout)` | 并发上传 `notify.File`，每个端点对应一个错误（下标对齐） |

@@ -17,9 +17,10 @@ type discordEmbedField struct {
 }
 
 type discordEmbed struct {
-	Title  string              `json:"title"`
-	Color  int                 `json:"color"`
-	Fields []discordEmbedField `json:"fields"`
+	Title       string              `json:"title"`
+	Description string              `json:"description,omitempty"`
+	Color       int                 `json:"color"`
+	Fields      []discordEmbedField `json:"fields"`
 }
 
 type discordErrorResponse struct {
@@ -69,6 +70,14 @@ func appendUnique(values []string, want string) []string {
 }
 
 func (m Message) discordEmbed() discordEmbed {
+	return m.discordEmbedFor("")
+}
+
+// discordEmbedFor builds the embed while reserving room for the top-level
+// mention content. The total visible text (title + field names/values +
+// description) stays within MaxMessageBytes bytes, which also satisfies
+// Discord's 6000-character combined embed limit.
+func (m Message) discordEmbedFor(mentionContent string) discordEmbed {
 	color := 0x2ECC71 // green
 	switch {
 	case m.Signal != "" && !m.Succeeded():
@@ -76,24 +85,119 @@ func (m Message) discordEmbed() discordEmbed {
 	case !m.Succeeded():
 		color = 0xE74C3C // red
 	}
-	embed := discordEmbed{Title: limit(m.Title(), 256), Color: color}
+	title := limit(m.Title(), 256)
+
+	baseFields := make([]field, 0, len(m.fields()))
 	for _, f := range m.fields() {
 		value := f.value
-		if value == "" {
-			value = "-"
-		}
 		if f.label == "Command" {
-			value = "`" + limit(value, 890) + "`"
+			value = limit(value, 890)
 		} else {
 			value = limit(value, 900)
 		}
-		embed.Fields = append(embed.Fields, discordEmbedField{
-			Name:   f.label,
-			Value:  value,
-			Inline: false,
-		})
+		baseFields = append(baseFields, field{label: f.label, value: value})
+	}
+
+	build := func(fs []field, description string) discordEmbed {
+		embed := discordEmbed{Title: title, Description: description, Color: color}
+		for _, f := range fs {
+			value := f.value
+			if value == "" {
+				value = "-"
+			}
+			if f.label == "Command" {
+				value = "`" + value + "`"
+			}
+			embed.Fields = append(embed.Fields, discordEmbedField{
+				Name:   f.label,
+				Value:  value,
+				Inline: false,
+			})
+		}
+		return embed
+	}
+
+	budget := MaxMessageBytes
+	if mentionContent != "" {
+		budget -= len(mentionContent) + 1
+	}
+	if budget < 0 {
+		budget = 0
+	}
+	stdout := strings.ToValidUTF8(m.Stdout, "\uFFFD")
+	stderr := strings.ToValidUTF8(m.Stderr, "\uFFFD")
+	hasOutput := stdout != "" || stderr != ""
+
+	fields := baseFields
+	if hasOutput {
+		reserve := len(renderOutputSections(stdout, stderr, budget))
+		if reserve > 512 {
+			reserve = 512
+		}
+		if reserve > 0 {
+			fields = fitDiscordFields(fields, budget-reserve, build)
+		}
+	}
+
+	var description string
+	if hasOutput {
+		remaining := budget - embedTextLen(build(fields, ""))
+		if remaining > 0 {
+			description = renderOutputSections(stdout, stderr, remaining)
+		}
+	}
+	embed := build(fields, description)
+	if embedTextLen(embed) > budget {
+		fields = fitDiscordFields(fields, budget, func(fs []field, _ string) discordEmbed { return build(fs, "") })
+		embed = build(fields, "")
+		if embedTextLen(embed) > budget {
+			embed = build(nil, "")
+		}
 	}
 	return embed
+}
+
+func embedTextLen(embed discordEmbed) int {
+	n := len(embed.Title) + len(embed.Description)
+	for _, f := range embed.Fields {
+		n += len(f.Name) + len(f.Value)
+	}
+	return n
+}
+
+func fitDiscordFields(fs []field, target int, build func([]field, string) discordEmbed) []field {
+	out := append([]field(nil), fs...)
+	for {
+		over := embedTextLen(build(out, "")) - target
+		if over <= 0 {
+			return out
+		}
+		idx := -1
+		for i := range out {
+			if !trimmableField(out[i].label) || out[i].value == "" {
+				continue
+			}
+			if idx == -1 || len(out[i].value) > len(out[idx].value) {
+				idx = i
+			}
+		}
+		if idx == -1 {
+			return out
+		}
+		cur := out[idx].value
+		newBudget := len(cur) - over
+		if newBudget < 0 {
+			newBudget = 0
+		}
+		if newBudget >= len(cur) {
+			newBudget = len(cur) - 1
+		}
+		next := prefixWithEllipsis(cur, newBudget)
+		if next == cur {
+			next = ""
+		}
+		out[idx].value = next
+	}
 }
 
 func discordCheck(status int, respBody []byte) error {
@@ -110,8 +214,9 @@ func discordCheck(status int, respBody []byte) error {
 }
 
 func (e Endpoint) sendDiscord(ctx context.Context, m Message) error {
-	payload := map[string]any{"embeds": []discordEmbed{m.discordEmbed()}}
-	if content, allowed := discordMentionContent(e.Mentions); allowed != nil {
+	content, allowed := discordMentionContent(e.Mentions)
+	payload := map[string]any{"embeds": []discordEmbed{m.discordEmbedFor(content)}}
+	if allowed != nil {
 		payload["content"] = content
 		payload["allowed_mentions"] = allowed
 	}

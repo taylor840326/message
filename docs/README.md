@@ -29,7 +29,7 @@ Host: builder-01
 Note: daily build
 ```
 
-- The command's stdout/stderr pass through to the terminal unchanged, and `message` exits with the same code as the wrapped command
+- The command's stdout/stderr still stream to the terminal unchanged, and their ANSI-stripped tails are attached to the notification as separate `stdout:` / `stderr:` blocks (whole message bounded to 4096 UTF-8 bytes, tail kept and marked `… [truncated]` when cut); `message` exits with the same code as the wrapped command
 - A failed push is written only to stderr and never changes the exit code
 - Supported channels: WeCom, Feishu, DingTalk (optional signing), Slack and Discord — all pure outbound HTTP POST notifications with zero third-party dependencies
 - Zero third-party dependencies at runtime, a single binary; pushing a `v*` tag automatically publishes artifacts for 6 platforms
