@@ -496,3 +496,13 @@ worker 收到 SIGTERM → 信号转发器转发给子进程 → WaitStatus
 | 格式 / vet / race 测试 | `gofmt -l . && go vet ./... && go test -race ./...` | `gofmt` 无输出；vet 通过；3 个包全通过，含新增捕获/渲染测试（ANSI 剥离、64 KiB 尾部上限、UTF-8 边界、反引号围栏、五渠道长字段与提醒下的 4096 字节预算、Discord embed 预算） |
 | 交叉编译 | `GOOS=linux go build ./...` / `GOOS=windows go build ./...` | 通过 |
 | dry-run E2E | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo message -dry-run -- sh -c 'printf "out line 1\n  indented\n"; printf "err line\033[31m red\033[0m\n" >&2; exit 7'` | 退出码 `7`；独立 `stdout:` / `stderr:` 围栏代码块保留缩进；ANSI 颜色被剥离（`err line red`）；dry-run 退出码不变 |
+
+### 9.16 v0.8.0（发布验证）
+
+| 检查项 | 命令 / 运行 | 结果 |
+| --- | --- | --- |
+| CI | push main `6569363` 触发 run `50028668754` | success |
+| Release | push tag `v0.8.0` 触发 run `50028677108` | success，6 个产物 + `checksums.txt` |
+| 产物校验 | `gh release download v0.8.0 --repo taylor840326/message` 后 `shasum -a 256 -c checksums.txt` | 6 个文件全 `OK` |
+| 版本注入 | `./message-v0.8.0-darwin-arm64 -version` | `message v0.8.0` |
+| 捕获输出 dry-run 冒烟 | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo ./message-v0.8.0-darwin-arm64 -dry-run -- sh -c 'printf "release-out\n  keep-indent\n"; printf "release-err\n" >&2; exit 7'` | 退出码 `7`；独立 `stdout:` / `stderr:` 代码块，缩进保留 |

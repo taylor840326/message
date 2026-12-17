@@ -502,3 +502,13 @@ The same English-first policy applies here: new code comments and user-visible s
 | Formatting / vet / race tests | `gofmt -l . && go vet ./... && go test -race ./...` | `gofmt` clean; vet pass; all 3 packages pass, including new capture/render tests (ANSI stripping, 64 KiB tail caps, UTF-8 boundaries, backtick fences, 4096-byte budget with long fields and mentions across all five channels, Discord embed budget) |
 | Cross-compile | `GOOS=linux go build ./...` / `GOOS=windows go build ./...` | pass |
 | Dry-run E2E | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo message -dry-run -- sh -c 'printf "out line 1\n  indented\n"; printf "err line\033[31m red\033[0m\n" >&2; exit 7'` | exit `7`; separate `stdout:` / `stderr:` fenced blocks preserving indentation; ANSI color stripped (`err line red`); dry-run exit code unchanged |
+
+### 9.16 v0.8.0 (release verification)
+
+| Check | Command / run | Result |
+| --- | --- | --- |
+| CI | push main `6569363` triggered run `50028668754` | success |
+| Release | push tag `v0.8.0` triggered run `50028677108` | success, 6 artifacts + `checksums.txt` |
+| Asset checksums | `gh release download v0.8.0 --repo taylor840326/message` then `shasum -a 256 -c checksums.txt` | all 6 files `OK` |
+| Version injection | `./message-v0.8.0-darwin-arm64 -version` | `message v0.8.0` |
+| Captured-output dry-run smoke | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo ./message-v0.8.0-darwin-arm64 -dry-run -- sh -c 'printf "release-out\n  keep-indent\n"; printf "release-err\n" >&2; exit 7'` | exit `7`; separate `stdout:` / `stderr:` blocks, indentation preserved |
