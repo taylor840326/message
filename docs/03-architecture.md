@@ -522,3 +522,13 @@ The same English-first policy applies here: new code comments and user-visible s
 | Cross-compile | `GOOS=linux go build ./...` / `GOOS=windows go build ./...` | pass |
 | Dry-run E2E (default note) | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo message -dry-run -- sh -c 'echo "out line"; echo "err line" >&2'` | stdout/stderr blocks rendered, then `Note: This message was sent by message (https://github.com/taylor840326/message).` as the last line; WeCom markdown ends with `<font color="comment">Note: …</font>` |
 | Dry-run E2E (custom note) | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo MESSAGE_BODY="nightly build" message -dry-run -- sh -c 'echo hi'` | stdout block rendered, then `Note: nightly build` as the last line |
+### 9.18 v0.9.0 (release verification)
+
+| Check | Command / run | Result |
+| --- | --- | --- |
+| CI | push main `b54ec12` triggered run `50082865202` | success |
+| Release | push tag `v0.9.0` triggered run `50082873121` | success, 6 artifacts + `checksums.txt` |
+| Asset checksums | `gh release download v0.9.0 --repo taylor840326/message` then `shasum -a 256 -c checksums.txt` | all 6 files `OK` (linux-arm64 needed a retry after a transient EOF from the asset CDN) |
+| Version injection | `./message-v0.9.0-darwin-arm64 -version` | `message v0.9.0` |
+| Note footer dry-run smoke | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo MESSAGE_BODY="" ./message-v0.9.0-darwin-arm64 -dry-run -- sh -c 'echo "out line"; echo "err line" >&2'` and `MESSAGE_BODY="nightly build"` | default Note footer rendered last as `<font color="comment">Note: This message was sent by message (https://github.com/taylor840326/message).</font>`; custom note renders `<font color="comment">Note: nightly build</font>` after the stdout block |
+| Release notes | `gh release view v0.9.0` | auto-generated "What's Changed" includes `b54ec12` and Full Changelog `v0.8.0...v0.9.0` |

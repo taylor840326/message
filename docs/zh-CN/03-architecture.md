@@ -516,3 +516,13 @@ worker 收到 SIGTERM → 信号转发器转发给子进程 → WaitStatus
 | 交叉编译 | `GOOS=linux go build ./...` / `GOOS=windows go build ./...` | 通过 |
 | dry-run E2E（默认） | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo message -dry-run -- sh -c 'echo "out line"; echo "err line" >&2'` | stdout/stderr 代码块之后，最后一行是 `Note: This message was sent by message (https://github.com/taylor840326/message).`；企业微信 markdown 以 `<font color="comment">Note: …</font>` 结尾 |
 | dry-run E2E（自定义） | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo MESSAGE_BODY="nightly build" message -dry-run -- sh -c 'echo hi'` | stdout 代码块之后，最后一行是 `Note: nightly build` |
+### 9.18 v0.9.0（发布验证）
+
+| 检查项 | 命令 / 运行 | 结果 |
+| --- | --- | --- |
+| CI | push main `b54ec12` 触发 run `50082865202` | success |
+| Release | push tag `v0.9.0` 触发 run `50082873121` | success，6 个产物 + `checksums.txt` |
+| 产物校验 | `gh release download v0.9.0 --repo taylor840326/message` 后 `shasum -a 256 -c checksums.txt` | 6 个文件全 `OK`（linux-arm64 因资产 CDN 临时 EOF 重试后成功） |
+| 版本注入 | `./message-v0.9.0-darwin-arm64 -version` | `message v0.9.0` |
+| Note footer dry-run 冒烟 | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo MESSAGE_BODY="" ./message-v0.9.0-darwin-arm64 -dry-run -- sh -c 'echo "out line"; echo "err line" >&2'` 与 `MESSAGE_BODY="nightly build"` | 默认 Note footer 位于最后：`<font color="comment">Note: This message was sent by message (https://github.com/taylor840326/message).</font>`；自定义内容在 stdout 代码块之后渲染 `<font color="comment">Note: nightly build</font>` |
+| Release notes | `gh release view v0.9.0` | 自动生成的 "What's Changed" 含 `b54ec12`，Full Changelog 为 `v0.8.0...v0.9.0` |
