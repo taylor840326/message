@@ -90,7 +90,7 @@ $ message -- ls --version   # --version 属于 ls
 | 变量 | 说明 |
 | --- | --- |
 | `MESSAGE_ROBOT` | **必填**。机器人凭证，见下方格式；未设置时只执行命令、不推送 |
-| `MESSAGE_BODY` | 特殊说明，会出现在消息最后一行；未设置时该行留空 |
+| `MESSAGE_BODY` | 显示在消息最底部（stdout/stderr 之后）`Note:` 后的文本，以小号灰色字体呈现；未设置或为空白时默认为 `This message was sent by message (https://github.com/taylor840326/message).` |
 | `MESSAGE_STATE_DIR` | 任务记录与后台日志的存放目录（默认 `~/.message`） |
 
 `MESSAGE_ROBOT` 支持以下写法，多个渠道用逗号分隔，会并发推送：
@@ -144,14 +144,17 @@ Finished: 2026-12-14 12:03:20 +0800
 Duration: 3m20s
 Exit code: 0
 Host: builder-01
+
 Note: nightly build
 ```
+
+`Note:` 行始终位于消息最底部，并按各渠道原生的小号/弱化样式渲染：企业微信灰色 comment 字体（`<font color="comment">`）、飞书卡片 `note` 元素、Slack `context` block、Discord embed footer、钉钉引用行。`MESSAGE_BODY` 未设置或为空白时显示默认英文文案。
 
 命令失败时标题变成 `❌ Command failed (exit code N)`，飞书卡片标题变红；命令被杀掉时是 `⚠️ Command interrupted (signal: killed)`。Slack 使用 mrkdwn（`*加粗*`、反引号命令）；Discord 渲染彩色 embed（绿色成功 / 橙色中断 / 红色失败）。推送文案默认英文，渠道别名（`企业微信` / `飞书` / `钉钉`）仍可作为输入兼容。
 
 ### 捕获输出
 
-命令的 stdout 与 stderr 会原样透传到终端，同时被捕获用于通知。捕获副本会剥离 ANSI 转义序列；非空流在 `Note:` 之后以带标签的独立代码块展示：
+命令的 stdout 与 stderr 会原样透传到终端，同时被捕获用于通知。捕获副本会剥离 ANSI 转义序列；非空流在末尾 `Note:` footer 之前以带标签的独立代码块展示：
 
 ````
 stdout:

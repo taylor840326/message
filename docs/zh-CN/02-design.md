@@ -97,7 +97,7 @@ type Message struct {
 	Duration time.Duration // End - Start
 	ExitCode int
 	Signal   string        // 非空表示被信号中断
-	Note     string        // MESSAGE_BODY，可为空
+	Note     string        // MESSAGE_BODY 在 `Note:` 后的值；为空时回退 DefaultNote
 	Stdout   string        // 捕获的 stdout（已剥离 ANSI），可为空
 	Stderr   string        // 捕获的 stderr（已剥离 ANSI），可为空
 }
@@ -113,20 +113,22 @@ type Message struct {
 | 4 | 耗时 | `Duration`；< 1s 用 `123ms`，否则 `1.234s`/`3m20s` | — |
 | 5 | 退出码 | `ExitCode` | — |
 | 6 | 主机 | `Hostname()`；为空则整行省略 | 200 rune |
-| 7 | 特殊说明 | `MESSAGE_BODY`；为空则**保留标签、值为空** | 2000 rune |
-| 8 | `stdout:` 区块 | `Message.Stdout`；为空则省略；渲染为围栏代码块 | 整条消息 4096 字节预算，保留尾部 |
-| 9 | `stderr:` 区块 | `Message.Stderr`；为空则省略；渲染为围栏代码块 | 整条消息 4096 字节预算，保留尾部 |
+| 7 | `stdout:` 区块 | `Message.Stdout`；为空则省略；渲染为围栏代码块 | 整条消息 4096 字节预算，保留尾部 |
+| 8 | `stderr:` 区块 | `Message.Stderr`；为空则省略；渲染为围栏代码块 | 整条消息 4096 字节预算，保留尾部 |
+| 9 | `Note:` footer | 始终位于最后（stdout/stderr 之后）；`MESSAGE_BODY` 去空白后使用，空/纯空白时用 `DefaultNote` | 2000 rune，计入整条消息 4096 字节预算 |
 
 ### 5.2 所有渲染
 
-所有文本类渲染都经过 `notify/render.go`（`Message.renderWith`）：整条报告上限为 **4096 UTF-8 字节**，即五个渠道中单条消息最严格的限制（企业微信 markdown）。先裁剪 `Command`/`Host`/`Note` 字段，再把剩余预算分给 `stdout` 与 `stderr` 区块；超长输出保留尾部并加 `… [truncated]` 标记；正文含反引号时加长代码围栏。Discord 把同一预算用于 `len(content) + 1 + embedTextLen(embed)`。
+所有文本类渲染都经过 `notify/render.go`（`Message.renderWith`）：整条报告上限为 **4096 UTF-8 字节**，即五个渠道中单条消息最严格的限制（企业微信 markdown）。先裁剪 `Command`/`Host` 字段，再把剩余预算分给 `stdout` 与 `stderr` 区块，`Note:` footer 最后渲染并计入预算；超长输出保留尾部并加 `… [truncated]` 标记；正文含反引号时加长代码围栏。Discord 把同一预算用于 `len(content) + 1 + embedTextLen(embed)`（embed footer 也计入）。
 
 | 渲染 | 用在哪 | 特点 |
 | --- | --- | --- |
-| `Text()` | `-dry-run` 输出、飞书文本回退 | 纯文本，首行标题，之后 `标签：值` |
-| `Markdown()` | 企业微信群机器人（`msgtype=markdown`） | 首行加粗标题；字段用 `> ` 引用块；命令值用反引号包住 |
-| `CardBody()` | 飞书交互式卡片 `div.lark_md` | 标签加粗；不用反引号（lark_md 行内代码语法不同） |
-| `SlackMarkdown()` | Slack Incoming Webhook | Slack mrkdwn：标题 `*...*` 加粗、`*标签*: 值`、命令用反引号包住，在统一 4096 字节预算内渲染 |
+| `Text()` | `-dry-run` 输出、飞书文本回退 | 纯文本，首行标题，之后 `标签：值`；Note footer 是最后一行纯文本 |
+| `Markdown()` | 企业微信群机器人（`msgtype=markdown`） | 首行加粗标题；字段用 `> ` 引用块；命令值用反引号包住；Note footer 用灰色 `<font color="comment">` |
+| `CardBody()` | 飞书交互式卡片 `div.lark_md` | 标签加粗；不用反引号（lark_md 行内代码语法不同）；Note footer 通过卡片底部独立 `note` 元素发送 |
+| `DingTalkMarkdown()` | 钉钉群机器人（`msgtype=markdown`） | 钉钉 markdown 不支持灰色字体；Note footer 渲染为 `> ` 引用行 |
+| `SlackMarkdown()` / Slack blocks | Slack Incoming Webhook | Slack mrkdwn：标题 `*...*` 加粗、`*标签*: 值`、命令用反引号包住；payload 包含 section blocks，并在最后追加 `context` block 作为 Note footer |
+| `discordEmbed()` | Discord 频道 Webhook | embed 含标题、彩色状态条（绿/橙/红）和逐字段内容；Note footer 放在 embed `footer`；值裁剪保证 embed（含顶层 mention `content`）不超 4096 字节预算 |
 | `discordEmbed()` | Discord 频道 Webhook | 彩色 embed（绿/橙/红状态色），每个消息字段对应一个 embed field，值与顶层 mention `content` 一起控制在 4096 字节预算内 |
 
 标题（`Title()`）三态：
@@ -423,6 +425,13 @@ message/
 ## 15. 捕获 stdout/stderr（R18）
 
 - **捕获路径**：`ExecuteWith` 将 stdout/stderr 接到 OS 管道，每个流一个 goroutine 拷贝到 `io.MultiWriter`——调用方的终端 writer（原始字节、不改写）与 `captureWriter`（ANSI 剥离 + 64 KiB 尾部环形缓冲）。暴露 `Result.Stdout`/`Result.Stderr`；`Report` 复制进 `notify.Message`。
-- **格式保留**：捕获文本保留字节/换行/空格/缩进；只有捕获副本剥离完整 ANSI 控制序列（终端副本不动）。缺失的流不进通知（不渲染空的 `stdout:`/`stderr:` 块）；两个流都存在时以独立围栏代码块渲染在 `Note` 字段之后。
+- **格式保留**：捕获文本保留字节/换行/空格/缩进；只有捕获副本剥离完整 ANSI 控制序列（终端副本不动）。缺失的流不进通知（不渲染空的 `stdout:`/`stderr:` 块）；两个流都存在时以独立围栏代码块渲染在末尾 `Note:` footer 之前。
 - **单条消息上限**：各渠道限制不同——企业微信 markdown 为 4096 UTF-8 字节，飞书卡片/消息、钉钉 markdown、Slack 文本与 Discord embed 各有上限。渲染统一以 **4096 UTF-8 字节**为整条消息上限（最严格者），扣除 mention 前缀与 Discord `content`。超长输出保留尾部 + `… [truncated]`，并优先裁剪 `Command`/`Host`/`Note`。不拆成多条消息。
 - **测试**：`capture_test.go`、`exec_test.go`、`send_test.go`、`notify/render_test.go`。
+
+## 16. 通过 `MESSAGE_BODY` 渲染 Note footer（R19）
+
+- **输入与默认值**：`MESSAGE_BODY` 即 `Note:` 后的值；未设置或纯空白时回退到 `DefaultNote = "This message was sent by message (https://github.com/taylor840326/message)."`。值会 `strings.TrimSpace` 去空白、限制 2000 rune，并计入 4096 字节整条消息预算。
+- **位置**：footer 始终是最后一个区块，位于捕获的 `stdout`/`stderr` 之后；它是同一条通知中的一个块，不单独推送。
+- **各渠道原生弱化样式**：企业微信 markdown 用 `<font color="comment">` 包住（灰色）；飞书卡片把 footer 拆为底部 `note` 元素（`plain_text`）；Slack 正文走 section blocks，末尾追加 `context` block（顶层 `text` 仍作回退）；Discord 放进 embed `footer.text`；钉钉用 `> Note:` 引用行（其 markdown 不支持字体颜色）；纯文本保留 `Note: ...`。
+- **裁剪**：超预算时先裁剪 `Command`/`Host`/`Note`（省略号），再收缩输出尾部；若 footer 仍须缩小则头部截断，绝不突破 4096 字节上限。

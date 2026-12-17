@@ -134,8 +134,71 @@ func TestRenderContainsAllFields(t *testing.T) {
 func TestRenderEmptyNote(t *testing.T) {
 	m := sampleMessage()
 	m.Note = ""
-	if !strings.HasSuffix(m.Text(), "Note: ") {
-		t.Fatalf("empty note should still be rendered as an empty trailing line:\n%s", m.Text())
+	if !strings.HasSuffix(m.Text(), "Note: "+DefaultNote) {
+		t.Fatalf("empty note should fall back to the default Note footer:\n%s", m.Text())
+	}
+	m.Note = "   "
+	if !strings.HasSuffix(m.Text(), "Note: "+DefaultNote) {
+		t.Fatalf("blank note should fall back to the default Note footer:\n%s", m.Text())
+	}
+}
+
+func TestRenderNoteFooterPositionAndStyle(t *testing.T) {
+	m := sampleMessage()
+	m.Stdout = "stdout-body"
+	m.Note = "custom note"
+	text := m.Text()
+	if !strings.HasSuffix(text, "\n\nNote: custom note") {
+		t.Fatalf("Text footer should be the last block:\n%s", text)
+	}
+	if strings.Index(text, "stdout-body") > strings.LastIndex(text, "Note: custom note") {
+		t.Fatalf("Note footer must follow stdout:\n%s", text)
+	}
+	md := m.Markdown()
+	if !strings.HasSuffix(md, `<font color="comment">Note: custom note</font>`) {
+		t.Fatalf("WeCom markdown footer should be gray comment text:\n%s", md)
+	}
+	if !strings.HasSuffix(m.DingTalkMarkdown(), "> Note: custom note") {
+		t.Fatalf("DingTalk markdown footer should be a quote:\n%s", m.DingTalkMarkdown())
+	}
+	if n := strings.Count(text, "Note: "); n != 1 {
+		t.Fatalf("expected exactly one Note footer, got %d:\n%s", n, text)
+	}
+}
+
+func TestChannelNoteFooters(t *testing.T) {
+	m := sampleMessage()
+	m.Note = "custom note"
+
+	card := m.feishuCardFor(nil)
+	elements := card["elements"].([]any)
+	last := elements[len(elements)-1].(map[string]any)
+	if last["tag"] != "note" {
+		t.Fatalf("Feishu card should end with a note element, got %+v", last)
+	}
+	noteEl := last["elements"].([]any)[0].(map[string]any)
+	if noteEl["tag"] != "plain_text" || noteEl["content"] != "Note: custom note" {
+		t.Fatalf("unexpected Feishu note element: %+v", noteEl)
+	}
+
+	blocks := slackBlocks("body", "Note: custom note")
+	lastBlock := blocks[len(blocks)-1].(map[string]any)
+	if lastBlock["type"] != "context" {
+		t.Fatalf("Slack should end with a context block, got %+v", lastBlock)
+	}
+	ctxText := lastBlock["elements"].([]any)[0].(map[string]any)["text"]
+	if ctxText != "Note: custom note" {
+		t.Fatalf("unexpected Slack context text: %v", ctxText)
+	}
+
+	embed := m.discordEmbedFor("")
+	if embed.Footer == nil || embed.Footer.Text != "Note: custom note" {
+		t.Fatalf("Discord should have a footer with the Note line, got %+v", embed.Footer)
+	}
+	m.Note = ""
+	embed = m.discordEmbedFor("")
+	if embed.Footer == nil || embed.Footer.Text != "Note: "+DefaultNote {
+		t.Fatalf("Discord footer should use the default Note, got %+v", embed.Footer)
 	}
 }
 

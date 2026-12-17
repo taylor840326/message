@@ -134,9 +134,9 @@ type Message struct {               // 一次命令执行的完整结果
 - `Result` 与 `notify.Message` 的边界：`Result` 是「执行事实」，`Message` 是「渲染输入」；`Report(res, note)` 做一次显式转换，避免两个包互相 import；
 - `Endpoint.Key` 保存裸 key/token、`token:secret`（钉钉）或完整 webhook URL，由 `webhookURL()` 归一；钉钉加签在其发送器内处理，Slack/Discord 在解析时就要求完整 URL；
 - `Endpoint.Mentions` 保存从 `<channel>@<target>[+<target>]:<value>`（或 JSON 键形式）解析并归一化的提醒目标；`ParseRobots` 通过 `normalizeMentionTarget` 按渠道校验目标、拒绝非法值，并对同一渠道+key 的重复片段合并去重提醒列表；
-- `Message` 是不可变的 DTO：`Send` 只读，所有渲染方法（Text/Markdown/CardBody 以及 SlackMarkdown/discordEmbed）都由同一个 `fields()` 派生，保证所有渠道与 dry-run 看到的是同一份事实。
-- `Result.Stdout`/`Stderr` 与 `Message.Stdout`/`Stderr` 保存捕获尾部（每流最多 64 KiB，已剥离 ANSI 控制序列，非法 UTF-8 替换为 U+FFFD）。每条发出的消息把非空流渲染为独立的 `stdout:` / `stderr:` 围栏代码块：保留原有换行、空格与缩进，需要截断时保留尾部，并用 `… [truncated]` 标记被截部分。
-- 消息大小统一受 `notify.MaxMessageBytes = 4096` UTF-8 字节约束（最严厉的渠道限制，企业微信 markdown）。`notify/render.go` 为输出代码块预留空间，必要时裁剪/拟合现有字段（`Command`/`Host`/`Note`），把剩余预算在 stdout 与 stderr 之间分配以保留两边尾部，按输出中最长反引号连续段加长围栏，并用最终前缀字节守卫防止 mention 前缀撑破预算。Discord 在顶层 mention content 与 embed 之间共享同一预算（`embedTextLen` <= 4096 - len(content) - 1）。消息不会拆分成多条推送。
+- `Message` 是不可变的 DTO：`Send` 只读，所有渲染方法（Text/Markdown/CardBody 以及 DingTalkMarkdown/SlackMarkdown/discordEmbed）都由同一个 `fields()` 派生，保证所有渠道与 dry-run 看到的是同一份事实；每个渠道都以由 `noteLine()` 生成的 Note footer 结束（`MESSAGE_BODY`，未设置或空白时回退到 `DefaultNote`），使用渠道的弱化样式（企业微信 `<font color="comment">`、钉钉 markdown 引用、飞书 `note` 元素、Slack `context` block、Discord embed `footer`，纯文本渠道为普通文本）。
+- `Result.Stdout`/`Stderr` 与 `Message.Stdout`/`Stderr` 保存捕获尾部（每流最多 64 KiB，已剥离 ANSI 控制序列，非法 UTF-8 替换为 U+FFFD）。每条发出的消息把非空流渲染为独立的 `stdout:` / `stderr:` 围栏代码块：保留原有换行、空格与缩进，需要截断时保留尾部，并用 `… [truncated]` 标记被截部分。Note footer 始终位于输出代码块之后，是通知的最后一段。
+- 消息大小统一受 `notify.MaxMessageBytes = 4096` UTF-8 字节约束（最严厉的渠道限制，企业微信 markdown）。`notify/render.go` 为输出代码块预留空间，必要时拟合/裁剪 `Command`/`Host` 与末尾 Note footer，把剩余预算在 stdout 与 stderr 之间分配以保留两边尾部，按输出中最长反引号连续段加长围栏，并用最终前缀字节守卫防止 mention 前缀撑破预算。Discord 在顶层 mention content 与 embed 之间共享同一预算（`embedTextLen` <= 4096 - len(content) - 1）。消息不会拆分成多条推送。
 - `File` 是文件上传的对应模型：`Path` 必填，`Name` 缺省取 `filepath.Base(Path)`，`Size` 在 `os.Stat` 校验普通文件时填充。`SupportsFile()` 仅对企业微信与 Discord 为 true；`FileSupportError()` 给其他渠道返回明确原因，`SendFile` 对不支持的端点直接拒绝、不发请求。
 
 任务登记表（根包）：
@@ -256,7 +256,8 @@ worker 收到 SIGTERM → 信号转发器转发给子进程 → WaitStatus
 捕获的 stdout/stderr（64 KiB 尾部、无 ANSI、合法 UTF-8）
   → fields() + 为输出代码块预留 512 字节
   → stdout/stderr 渲染为独立围栏代码块（裁剪时保留尾部）
-  → 仍超过 4096 字节：裁剪 Command/Host/Note、收缩输出尾部，
+  → 追加 Note footer（MESSAGE_BODY 或 DefaultNote）作为最后一段
+  → 仍超过 4096 字节：裁剪 Command/Host 与 Note footer、收缩输出尾部，
     每处裁剪标记 "... [truncated]"，最后执行前缀字节守卫
   → 渠道 payload 保持在 4096 字节统一预算内（不拆分消息）
 ```
@@ -274,7 +275,7 @@ worker 收到 SIGTERM → 信号转发器转发给子进程 → WaitStatus
 | 传输层 | HTTP 非 200 / 业务 errcode / 超时 | 聚合并排序打印，退出码不变 | stderr |
 | 渲染层 | JSON 编码失败 | 基本不可能（纯结构体）；失败计入该渠道错误 | stderr |
 | 输出捕获层 | 每流输出超 64 KiB / ANSI 控制序列 / 非法 UTF-8 / 管道读取错误 | 仅保留尾部、剥离 ANSI、非法字节替换为 U+FFFD；捕获错误忽略 | 消息体（捕获尾部） |
-| 消息大小层 | 渲染后消息将超过 4096 字节统一预算 | 预留输出空间、裁剪 Command/Host/Note、保留两条输出尾部、加截断标记、最终前缀守卫；绝不拆成多条消息 | 消息体 |
+| 消息大小层 | 渲染后消息将超过 4096 字节统一预算 | 预留输出空间、拟合/裁剪 Command/Host 与 Note footer、保留两条输出尾部、加截断标记、最终前缀守卫；绝不拆成多条消息 | 消息体 |
 | 任务登记层 | 状态目录不可写 / 记录写入失败 | 打印到 stderr，命令继续执行；`-ps`/`-status` 返回 `1` | stderr |
 | 后台层 | `-d` 启动 worker 失败 | 打印 `message: cannot start in background: ...`，退出 `1` | stderr |
 | 文件层 | 路径不存在/为目录/未设置 `MESSAGE_ROBOT`/`-file` 参数冲突 | 明确报错退出 `1`（参数冲突退出 `2`）；不支持渠道跳过并给出原因 | stderr |
@@ -333,7 +334,7 @@ worker 收到 SIGTERM → 信号转发器转发给子进程 → WaitStatus
 4. `notify_test.go`：httptest 覆盖成功、错误码、解析与脱敏；
 5. README/docs：环境变量写法与协议说明。
 
-新增消息字段：在 `Message` 加字段 → `fields()` 插入位置 → 三种渲染自动生效 → 补渲染单测。**不要**在 `wecom.go`/`feishu.go` 里各自拼字段，否则三种渲染会漂移。
+新增消息字段：在 `Message` 加字段 → `fields()` 插入位置 → 三种渲染自动生效 → 补渲染单测。**不要**在 `wecom.go`/`feishu.go` 里各自拼字段，否则三种渲染会漂移。Note footer 有意不作为 `fields()` 条目：它走 `notify/render.go` 末尾的 `renderFooter` 路径，确保所有样式都把它放在最后一段，且为空/空白时回退到 `DefaultNote`。
 
 新增或修改渲染段落/大小规则：在 `notify/render.go` 的共享引擎（`renderWith`、`formatOutputSection`、字段拟合）中扩展，并在 `notify/render_test.go` 覆盖；所有通知样式与 dry-run 都走同一套 4096 字节预算和截断辅助函数。
 
@@ -506,3 +507,12 @@ worker 收到 SIGTERM → 信号转发器转发给子进程 → WaitStatus
 | 产物校验 | `gh release download v0.8.0 --repo taylor840326/message` 后 `shasum -a 256 -c checksums.txt` | 6 个文件全 `OK` |
 | 版本注入 | `./message-v0.8.0-darwin-arm64 -version` | `message v0.8.0` |
 | 捕获输出 dry-run 冒烟 | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo ./message-v0.8.0-darwin-arm64 -dry-run -- sh -c 'printf "release-out\n  keep-indent\n"; printf "release-err\n" >&2; exit 7'` | 退出码 `7`；独立 `stdout:` / `stderr:` 代码块，缩进保留 |
+
+### 9.17 通过 MESSAGE_BODY 控制 Note footer（R19，下一版本发布前本地验证）
+
+| 检查项 | 命令 / 运行 | 结果 |
+| --- | --- | --- |
+| 格式 / vet / 单测 / race | `gofmt -l . && go vet ./... && go test ./... && go test -race ./...` | `gofmt` 无输出；vet 通过；3 个包全通过，含新增默认/自定义 Note footer、渠道 footer 样式与 Slack block 测试 |
+| 交叉编译 | `GOOS=linux go build ./...` / `GOOS=windows go build ./...` | 通过 |
+| dry-run E2E（默认） | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo message -dry-run -- sh -c 'echo "out line"; echo "err line" >&2'` | stdout/stderr 代码块之后，最后一行是 `Note: This message was sent by message (https://github.com/taylor840326/message).`；企业微信 markdown 以 `<font color="comment">Note: …</font>` 结尾 |
+| dry-run E2E（自定义） | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo MESSAGE_BODY="nightly build" message -dry-run -- sh -c 'echo hi'` | stdout 代码块之后，最后一行是 `Note: nightly build` |

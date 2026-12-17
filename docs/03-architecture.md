@@ -137,9 +137,9 @@ type Message struct {               // complete result of one command execution
 - Boundary between `Result` and `notify.Message`: `Result` is the "execution fact", `Message` is the "rendering input"; `Report(res, note)` performs one explicit conversion so the two packages never import each other.
 - `Endpoint.Key` holds a bare key/token, a `token:secret` pair (DingTalk), or a full webhook URL, normalized by `webhookURL()`; DingTalk signing is applied in its own sender, and Slack/Discord require a full URL at parse time.
 - `Endpoint.Mentions` holds normalized reminder targets parsed from `<channel>@<target>[+<target>]:<value>` (or the JSON key form). `ParseRobots` validates targets per channel via `normalizeMentionTarget`, rejects invalid values, and merges/de-duplicates mentions for duplicate channel+key fragments.
-- `Message` is an immutable DTO: `Send` only reads it, and every rendering method (Text/Markdown/CardBody plus SlackMarkdown/discordEmbed) derives from the same `fields()`, guaranteeing that all channels and dry-run see the same facts.
-- `Result.Stdout`/`Stderr` and `Message.Stdout`/`Stderr` carry the captured tails (at most 64 KiB per stream, ANSI escape sequences stripped, invalid UTF-8 replaced with U+FFFD). Every outgoing message renders non-empty streams as separate fenced `stdout:` / `stderr:` blocks: original line breaks, spaces and indentation are preserved, the tail is kept when truncation is needed, and `… [truncated]` marks any cut output.
-- Message size is bounded by one shared budget, `notify.MaxMessageBytes = 4096` UTF-8 bytes (the strictest channel limit, WeCom markdown). `notify/render.go` reserves room for the output blocks, fits/trims existing fields (`Command`/`Host`/`Note`) when necessary, splits the remaining budget between stdout and stderr so both tails survive, extends the backtick fence past any run of backticks in the output, and applies a final prefix-bytes guard so mention prefixes cannot push a message over budget. Discord shares the same budget between top-level mention content and the embed (`embedTextLen` <= 4096 - len(content) - 1). Messages are never split into multiple pushes.
+- `Message` is an immutable DTO: `Send` only reads it, and every rendering method (Text/Markdown/CardBody plus DingTalkMarkdown/SlackMarkdown/discordEmbed) derives from the same `fields()`, guaranteeing that all channels and dry-run see the same facts; every channel ends with the Note footer built from `noteLine()` (`MESSAGE_BODY`, or `DefaultNote` when unset/blank) in the channel's muted style (WeCom `<font color="comment">`, DingTalk markdown quote, Feishu `note` element, Slack `context` block, Discord embed `footer`, plain text otherwise).
+- `Result.Stdout`/`Stderr` and `Message.Stdout`/`Stderr` carry the captured tails (at most 64 KiB per stream, ANSI escape sequences stripped, invalid UTF-8 replaced with U+FFFD). Every outgoing message renders non-empty streams as separate fenced `stdout:` / `stderr:` blocks: original line breaks, spaces and indentation are preserved, the tail is kept when truncation is needed, and `… [truncated]` marks any cut output. The Note footer always follows the output blocks and is the last section of the notification.
+- Message size is bounded by one shared budget, `notify.MaxMessageBytes = 4096` UTF-8 bytes (the strictest channel limit, WeCom markdown). `notify/render.go` reserves room for the output blocks, fits/trims `Command`/`Host` and the trailing Note footer when necessary, splits the remaining budget between stdout and stderr so both tails survive, extends the backtick fence past any run of backticks in the output, and applies a final prefix-bytes guard so mention prefixes cannot push a message over budget. Discord shares the same budget between top-level mention content and the embed (`embedTextLen` <= 4096 - len(content) - 1). Messages are never split into multiple pushes.
 - `File` is the file-upload counterpart: `Path` is required, `Name` defaults to `filepath.Base(Path)`, and `Size` is filled from `os.Stat` while validating that the path is a regular file. `SupportsFile()` is true only for WeCom and Discord; `FileSupportError()` returns the explicit reason for every other channel, and `SendFile` refuses unsupported endpoints without making a request.
 
 Job registry (root package):
@@ -259,7 +259,8 @@ worker receives SIGTERM → signal forwarder forwards to child → WaitStatus
 captured stdout/stderr (64 KiB tail, ANSI-free, valid UTF-8)
   → fields() + reserve 512 bytes for output blocks
   → render stdout/stderr as separate fenced blocks (tail kept when trimming)
-  → if still > 4096 bytes: trim Command/Host/Note, shrink output tails,
+  → append the Note footer (MESSAGE_BODY or DefaultNote) as the final section
+  → if still > 4096 bytes: trim Command/Host and the Note footer, shrink output tails,
     mark every cut with "... [truncated]", apply final prefix-bytes guard
   → channel payload within 4096-byte unified budget (no message splitting)
 ```
@@ -277,7 +278,7 @@ captured stdout/stderr (64 KiB tail, ANSI-free, valid UTF-8)
 | Transport layer | HTTP non-200 / business errcode / timeout | aggregate, sort, and print; exit code unchanged | stderr |
 | Rendering layer | JSON encoding failure | virtually impossible (plain structs); failure is counted as an error for that channel | stderr |
 | Output capture layer | output over 64 KiB per stream / ANSI sequences / invalid UTF-8 / pipe read error | keep only the tail, strip ANSI sequences, replace invalid bytes with U+FFFD; capture errors are ignored | message body (captured tail) |
-| Message size layer | rendered message would exceed the 4096-byte unified budget | reserve output room, fit Command/Host/Note, keep both output tails, add the truncation marker, final prefix guard; never split into multiple messages | message body |
+| Message size layer | rendered message would exceed the 4096-byte unified budget | reserve output room, fit Command/Host and the Note footer, keep both output tails, add the truncation marker, final prefix guard; never split into multiple messages | message body |
 | Job registry layer | state directory unwritable / record write fails | print to stderr, command still runs; `-ps`/`-status` return `1` | stderr |
 | Daemon layer | `-d` fails to spawn the worker | print `message: cannot start in background: ...`, exit `1` | stderr |
 | File layer | missing path / directory / unset `MESSAGE_ROBOT` / `-file` flag conflict | print an explicit error and exit `1` (or `2` for flag conflicts); unsupported channels are skipped with a reason | stderr |
@@ -338,7 +339,7 @@ Five channels (WeCom, Feishu, DingTalk, Slack, Discord) already exist; adding an
 4. `notify_test.go`: cover success, error-code paths, parsing and redaction with httptest;
 5. README/docs: environment-variable format and protocol description.
 
-Adding a message field: add the field to `Message` → insert it at the right position in `fields()` → all renderings pick it up automatically → add rendering unit tests. **Do not** assemble fields separately in `wecom.go`/`feishu.go`, or the three renderings will drift.
+Adding a message field: add the field to `Message` → insert it at the right position in `fields()` → all renderings pick it up automatically → add rendering unit tests. **Do not** assemble fields separately in `wecom.go`/`feishu.go`, or the three renderings will drift. The Note footer is intentionally not a `fields()` item: it goes through the trailing `renderFooter` path in `notify/render.go` so every style keeps it as the last section, and blank/unset notes fall back to `DefaultNote`.
 
 Adding or changing a rendered section or size rule: extend the shared engine in `notify/render.go` (`renderWith`, `formatOutputSection`, field fitting) and cover it in `notify/render_test.go`; all notification styles and dry-run go through the same 4096-byte budget and truncation helpers.
 
@@ -512,3 +513,12 @@ The same English-first policy applies here: new code comments and user-visible s
 | Asset checksums | `gh release download v0.8.0 --repo taylor840326/message` then `shasum -a 256 -c checksums.txt` | all 6 files `OK` |
 | Version injection | `./message-v0.8.0-darwin-arm64 -version` | `message v0.8.0` |
 | Captured-output dry-run smoke | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo ./message-v0.8.0-darwin-arm64 -dry-run -- sh -c 'printf "release-out\n  keep-indent\n"; printf "release-err\n" >&2; exit 7'` | exit `7`; separate `stdout:` / `stderr:` blocks, indentation preserved |
+
+### 9.17 Note footer via MESSAGE_BODY (R19, local verification before next release)
+
+| Check | Command / run | Result |
+| --- | --- | --- |
+| Formatting / vet / unit tests / race | `gofmt -l . && go vet ./... && go test ./... && go test -race ./...` | `gofmt` clean; vet pass; all 3 packages pass, including the new default/custom Note footer, channel footer style, and Slack block tests |
+| Cross-compile | `GOOS=linux go build ./...` / `GOOS=windows go build ./...` | pass |
+| Dry-run E2E (default note) | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo message -dry-run -- sh -c 'echo "out line"; echo "err line" >&2'` | stdout/stderr blocks rendered, then `Note: This message was sent by message (https://github.com/taylor840326/message).` as the last line; WeCom markdown ends with `<font color="comment">Note: …</font>` |
+| Dry-run E2E (custom note) | `MESSAGE_STATE_DIR=<tmp> MESSAGE_ROBOT=wecom:demo MESSAGE_BODY="nightly build" message -dry-run -- sh -c 'echo hi'` | stdout block rendered, then `Note: nightly build` as the last line |

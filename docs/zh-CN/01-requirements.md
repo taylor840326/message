@@ -22,7 +22,7 @@
 | R1 | 用 Go 写一个命令行工具，名字 `message` | 单二进制、可交叉编译、无需运行时 | `go build` 产出可执行文件，`message --version` 有输出 |
 | R2 | 模仿 `time`，后面直接跟要执行的命令和参数 | `message -- make -j8`，`--` 之后全部透传 | 子命令自己的 `--version` / `-v` 不被 `message` 吃掉 |
 | R3 | 命令执行完成后给指定的企业微信群和飞书群发消息 | 两个渠道都要支持，可同时配、可只配一个 | 配一个渠道只发一个；配两个并发发送 |
-| R4 | 消息体包含：① 执行的命令及参数 ② 开始时间 ③ 完成时间 ④ 特殊说明 | 特殊说明来自环境变量 `MESSAGE_BODY`，没有则置空 | 四条字段都在；`MESSAGE_BODY` 未设置时该行留空而不是消失 |
+| R4 | 消息体包含：① 执行的命令及参数 ② 开始时间 ③ 完成时间 ④ 特殊说明 | 特殊说明值来自环境变量 `MESSAGE_BODY`；未设置或为空白时使用默认英文文案（见 R19），作为消息最后一个区块渲染 | 四条字段都在；`MESSAGE_BODY` 未设置时在底部显示默认 `Note:` 文案而不是消失 |
 | R5 | 微信和飞书的机器人 token 通过 `MESSAGE_ROBOT` 环境变量传入 | 一个变量装两个渠道，需要区分渠道与 token | `wecom:<key>,feishu:<token>` 可用；非法写法有明确报错 |
 | R6 | 创建项目、使用版本控制、在 GitHub 建同名仓库 | 本地 git 仓库 + 远端 | `git log` 有提交，远端 main 分支一致 |
 | R7 | GitHub 上配置自动编译，每次打新 tag 触发 | tag `v*` 触发 workflow，不是每次 push 都发版 | 推 `v0.1.0` 后 Actions 产出 Release |
@@ -130,6 +130,18 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 - **单条消息预算**：4096 字节是整条通知的硬上限；输出可被裁剪以适配，但绝不拆成多条消息；
 - **输出是不可信文本**：捕获输出是任意命令文本，可能包含敏感信息，会发送到已配置的机器人，并渲染在安全的代码围栏内。
 
+### 2.7 补充需求：通过 MESSAGE_BODY 渲染 Note footer（本轮）
+
+| # | 补充需求 | 解读 | 验收点 |
+| --- | --- | --- | --- |
+| R19 | 让 `MESSAGE_BODY` 控制 `Note:` 后面的值，并把 Note 行放到消息最底部作为小号灰色 footer；`MESSAGE_BODY` 为空时显示默认英文文案 | Note footer 在 stdout/stderr 之后渲染，始终是最后一个区块。非空 `MESSAGE_BODY` 即 `Note:` 后的文本；为空或纯空白时使用 `This message was sent by message (https://github.com/taylor840326/message).`。footer 计入既有 4096 字节整条消息预算，仅在必要时裁剪。各渠道原生弱化样式：企业微信灰色 `<font color="comment">`、飞书卡片 `note` 元素、Slack `context` block、Discord embed `footer`、钉钉引用行 | `-dry-run` 与五个渠道 payload 都只有一条 `Note:` 行且位于最后（stdout/stderr 之后）；`MESSAGE_BODY` 未设置/空白时显示默认文案；单测覆盖默认/自定义 Note、footer 位置、各渠道 footer 形态与 4096 字节预算 |
+
+约束：
+
+- **不新增命令行参数或环境变量**：`MESSAGE_BODY` 仍是唯一输入；footer 属于同一条消息，不单独推送；
+- **解析向后兼容**：既有 `MESSAGE_BODY` 值继续生效并作为 Note 值显示（现在位于末尾 footer）；
+- **预算不变**：4096 UTF-8 字节上限与尾部截断规则仍然生效；长元数据优先裁剪，再考虑 footer。
+
 ## 5. 验收标准
 
 以下每一项都在本仓库的对应位置可复核（`docs/03-architecture.md` 的「验证记录」一节给了命令与结果）：
@@ -137,7 +149,7 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 - [x] `message -- sh -c 'exit 7'` 的退出码是 `7`
 - [x] `message -- sh -c 'exit 7'` 之后群里收到标题为「❌ Command failed (exit code 7)」的消息
 - [x] `message -- <不存在的命令>` 退出码 `127`，stderr 有明确提示
-- [x] `MESSAGE_BODY` 未设置时，消息最后一行是空的「Note:」
+- [x] `MESSAGE_BODY` 未设置或为空白时，消息最后一个区块是默认的 `Note:` footer；Note 始终位于 stdout/stderr 之后
 - [x] 只配 `wecom` 时飞书收不到；只配 `feishu` 时企业微信收不到
 - [x] 两个都配时并发发送，单渠道失败不影响另一渠道
 - [x] `MESSAGE_ROBOT=garbage` 时报错并跳过推送，命令仍正常执行、退出码不变
@@ -163,3 +175,4 @@ v0.2.0 追加，不改变 R1–R8 的任何语义：
 - [x] ANSI 转义序列仅从捕获副本剥离；换行、空格、缩进与字符内容保留
 - [x] 超长 stdout/stderr 保留尾部并带截断标记，所有渠道 payload 均不超过 4096 UTF-8 字节
 - [x] 捕获输出有单测覆盖 ANSI 剥离、尾部捕获、截断、UTF-8 安全、围栏转义与五个渠道
+- [x] `Note:` footer 始终在最后、使用各渠道原生弱化样式，`MESSAGE_BODY` 未设置/空白时回退默认英文文案

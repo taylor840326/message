@@ -46,7 +46,23 @@ func (m Message) feishuCardFor(mentions []string) map[string]any {
 	if p := feishuCardMentions(mentions); p != "" {
 		prefix = p + "\n"
 	}
-	content := m.render(styleCard, prefix, "", MaxMessageBytes)
+	full := m.render(styleCard, prefix, "", MaxMessageBytes)
+	content, note := splitNoteFooter(full)
+	elements := []any{
+		map[string]any{
+			"tag":  "div",
+			"text": map[string]any{"tag": "lark_md", "content": content},
+		},
+	}
+	if note != "" {
+		// Feishu's note element renders small muted gray text at the card bottom.
+		elements = append(elements, map[string]any{
+			"tag": "note",
+			"elements": []any{
+				map[string]any{"tag": "plain_text", "content": note},
+			},
+		})
+	}
 	return map[string]any{
 		"config": map[string]any{"wide_screen_mode": true},
 		"header": map[string]any{
@@ -56,13 +72,18 @@ func (m Message) feishuCardFor(mentions []string) map[string]any {
 				"content": m.Title(),
 			},
 		},
-		"elements": []any{
-			map[string]any{
-				"tag":  "div",
-				"text": map[string]any{"tag": "lark_md", "content": content},
-			},
-		},
+		"elements": elements,
 	}
+}
+
+// splitNoteFooter splits the rendered footer from the body at the last block
+// boundary. The footer line is always appended after a blank line.
+func splitNoteFooter(s string) (body, note string) {
+	const sep = "\n\nNote: "
+	if i := strings.LastIndex(s, sep); i >= 0 {
+		return s[:i], s[i+2:]
+	}
+	return s, ""
 }
 
 func feishuCardMentions(mentions []string) string {

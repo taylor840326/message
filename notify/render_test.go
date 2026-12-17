@@ -165,17 +165,27 @@ func TestSendSlackOutputWithinLimitWithMention(t *testing.T) {
 	if err := ep.Send(context.Background(), longOutputMessage()); err != nil {
 		t.Fatal(err)
 	}
-	var p map[string]string
+	var p struct {
+		Text   string `json:"text"`
+		Blocks []any  `json:"blocks"`
+	}
 	if err := json.Unmarshal(body, &p); err != nil {
 		t.Fatal(err)
 	}
-	if len(p["text"]) > MaxMessageBytes {
-		t.Fatalf("Slack text = %d bytes, want <= %d", len(p["text"]), MaxMessageBytes)
+	if len(p.Text) > MaxMessageBytes {
+		t.Fatalf("Slack text = %d bytes, want <= %d", len(p.Text), MaxMessageBytes)
 	}
 	for _, want := range []string{"<@U012AB3CD>", "TAIL-STDOUT", outputTruncatedMarker} {
-		if !strings.Contains(p["text"], want) {
-			t.Fatalf("Slack text is missing %q:\n%s", want, p["text"])
+		if !strings.Contains(p.Text, want) {
+			t.Fatalf("Slack text is missing %q:\n%s", want, p.Text)
 		}
+	}
+	if len(p.Blocks) == 0 {
+		t.Fatal("Slack payload should include blocks")
+	}
+	last := p.Blocks[len(p.Blocks)-1].(map[string]any)
+	if last["type"] != "context" {
+		t.Fatalf("Slack payload should end with a context Note block, got %+v", last)
 	}
 }
 

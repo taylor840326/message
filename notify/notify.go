@@ -181,15 +181,35 @@ func (m Message) fields() []field {
 	if m.Host != "" {
 		fs = append(fs, field{"Host", limit(m.Host, 200)})
 	}
-	fs = append(fs, field{"Note", limit(m.Note, 2000)})
 	return fs
 }
 
+// noteValue returns the Note value; an empty MESSAGE_BODY falls back to the
+// default English wording. Long notes are bounded like other free-text fields.
+func (m Message) noteValue() string {
+	note := strings.TrimSpace(m.Note)
+	if note == "" {
+		note = DefaultNote
+	}
+	return limit(note, 2000)
+}
+
+// noteLine returns the footer line shown at the very bottom of a message.
+func (m Message) noteLine() string {
+	return "Note: " + m.noteValue()
+}
+
 // Markdown renders the message as WeCom markdown, which understands bold,
-// inline code and the "> " quote prefix. The whole rendering is kept within
-// MaxMessageBytes UTF-8 bytes.
+// inline code, the "> " quote prefix and muted gray <font color="comment">.
+// The Note footer is rendered last, kept within MaxMessageBytes UTF-8 bytes.
 func (m Message) Markdown() string {
 	return m.render(styleMarkdown, "", "", MaxMessageBytes)
+}
+
+// DingTalkMarkdown renders the message for DingTalk markdown; its Note footer
+// uses a quote because DingTalk markdown has no font-size/color control.
+func (m Message) DingTalkMarkdown() string {
+	return m.render(styleDingTalk, "", "", MaxMessageBytes)
 }
 
 // CardBody is the Feishu card body: lark_md with bold labels, no inline code.

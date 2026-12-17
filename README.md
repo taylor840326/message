@@ -88,7 +88,7 @@ Options:
 | Variable | Description |
 | --- | --- |
 | `MESSAGE_ROBOT` | **Required.** Robot credentials, formats below. When unset the command still runs, nothing is pushed |
-| `MESSAGE_BODY` | Extra note, rendered on the last line; left empty when unset |
+| `MESSAGE_BODY` | Text shown after `Note:` in the footer at the very bottom of the message (after stdout/stderr), rendered as small muted text. When unset or blank it defaults to `This message was sent by message (https://github.com/taylor840326/message).` |
 | `MESSAGE_STATE_DIR` | Directory for job records and daemon logs (default `~/.message`) |
 
 `MESSAGE_ROBOT` accepts the following shapes; multiple channels are separated by commas and delivered concurrently:
@@ -142,14 +142,17 @@ Finished: 2026-12-14 12:03:20 +0800
 Duration: 3m20s
 Exit code: 0
 Host: builder-01
+
 Note: nightly build
 ```
+
+The `Note:` footer is always the last block and uses each channel's native small/muted style: WeCom gray comment font (`<font color="comment">`), a Feishu card `note` element, a Slack `context` block, a Discord embed footer, and a DingTalk quote. When `MESSAGE_BODY` is unset or blank, the default English footer text is shown instead.
 
 When the command fails the title becomes `❌ Command failed (exit code N)` and the Feishu card header turns red; when the command is killed by a signal the title is `⚠️ Command interrupted (signal: killed)`. Slack uses its mrkdwn dialect (`*bold*`, inline-code command); Discord renders a coloured embed (green success / orange interrupted / red failure).
 
 ### Captured output
 
-The command's stdout and stderr are streamed to the terminal unchanged and also captured for the notification. ANSI escape sequences are stripped from the captured copy; non-empty streams appear after `Note:` as separate code blocks:
+The command's stdout and stderr are streamed to the terminal unchanged and also captured for the notification. ANSI escape sequences are stripped from the captured copy; non-empty streams appear before the trailing `Note:` footer as separate code blocks:
 
 ````
 stdout:

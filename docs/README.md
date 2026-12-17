@@ -14,7 +14,7 @@ English | [简体中文](zh-CN/README.md)
 
 ```console
 $ export MESSAGE_ROBOT="wecom:<key>,feishu:<token>"
-$ export MESSAGE_BODY="daily build"          # optional; when omitted the line stays empty
+$ export MESSAGE_BODY="daily build"          # optional; when omitted the default Note footer is shown
 $ message -- make -j8
 ```
 
@@ -26,10 +26,11 @@ Finished: 2026-12-14 12:03:20 +0800
 Duration: 3m20s
 Exit code: 0
 Host: builder-01
+
 Note: daily build
 ```
 
-- The command's stdout/stderr still stream to the terminal unchanged, and their ANSI-stripped tails are attached to the notification as separate `stdout:` / `stderr:` blocks (whole message bounded to 4096 UTF-8 bytes, tail kept and marked `… [truncated]` when cut); `message` exits with the same code as the wrapped command
+- The command's stdout/stderr still stream to the terminal unchanged, and their ANSI-stripped tails are attached to the notification as separate `stdout:` / `stderr:` blocks before the trailing `Note:` footer (whole message bounded to 4096 UTF-8 bytes, tail kept and marked `… [truncated]` when cut); `message` exits with the same code as the wrapped command
 - A failed push is written only to stderr and never changes the exit code
 - Supported channels: WeCom, Feishu, DingTalk (optional signing), Slack and Discord — all pure outbound HTTP POST notifications with zero third-party dependencies
 - Zero third-party dependencies at runtime, a single binary; pushing a `v*` tag automatically publishes artifacts for 6 platforms

@@ -16,11 +16,16 @@ type discordEmbedField struct {
 	Inline bool   `json:"inline"`
 }
 
+type discordEmbedFooter struct {
+	Text string `json:"text"`
+}
+
 type discordEmbed struct {
 	Title       string              `json:"title"`
 	Description string              `json:"description,omitempty"`
 	Color       int                 `json:"color"`
 	Fields      []discordEmbedField `json:"fields"`
+	Footer      *discordEmbedFooter `json:"footer,omitempty"`
 }
 
 type discordErrorResponse struct {
@@ -98,8 +103,14 @@ func (m Message) discordEmbedFor(mentionContent string) discordEmbed {
 		baseFields = append(baseFields, field{label: f.label, value: value})
 	}
 
-	build := func(fs []field, description string) discordEmbed {
+	footerText := m.noteLine()
+	footerText = limit(footerText, 2048)
+
+	build := func(fs []field, description, footer string) discordEmbed {
 		embed := discordEmbed{Title: title, Description: description, Color: color}
+		if footer != "" {
+			embed.Footer = &discordEmbedFooter{Text: footer}
+		}
 		for _, f := range fs {
 			value := f.value
 			if value == "" {
@@ -135,23 +146,36 @@ func (m Message) discordEmbedFor(mentionContent string) discordEmbed {
 			reserve = 512
 		}
 		if reserve > 0 {
-			fields = fitDiscordFields(fields, budget-reserve, build)
+			fields = fitDiscordFields(fields, budget-reserve, func(fs []field, _ string) discordEmbed {
+				return build(fs, "", footerText)
+			})
 		}
 	}
 
 	var description string
 	if hasOutput {
-		remaining := budget - embedTextLen(build(fields, ""))
+		remaining := budget - embedTextLen(build(fields, "", footerText))
 		if remaining > 0 {
 			description = renderOutputSections(stdout, stderr, remaining)
 		}
 	}
-	embed := build(fields, description)
+	embed := build(fields, description, footerText)
 	if embedTextLen(embed) > budget {
-		fields = fitDiscordFields(fields, budget, func(fs []field, _ string) discordEmbed { return build(fs, "") })
-		embed = build(fields, "")
+		fields = fitDiscordFields(fields, budget, func(fs []field, _ string) discordEmbed {
+			return build(fs, "", footerText)
+		})
+		embed = build(fields, "", footerText)
 		if embedTextLen(embed) > budget {
-			embed = build(nil, "")
+			embed = build(nil, "", footerText)
+		}
+		if embedTextLen(embed) > budget {
+			// The footer itself is too long for the remaining budget.
+			avail := budget - len(embed.Title)
+			if avail < 0 {
+				avail = 0
+			}
+			footerText = prefixWithEllipsis(footerText, avail)
+			embed = build(nil, "", footerText)
 		}
 	}
 	return embed
@@ -161,6 +185,9 @@ func embedTextLen(embed discordEmbed) int {
 	n := len(embed.Title) + len(embed.Description)
 	for _, f := range embed.Fields {
 		n += len(f.Name) + len(f.Value)
+	}
+	if embed.Footer != nil {
+		n += len(embed.Footer.Text)
 	}
 	return n
 }

@@ -22,7 +22,7 @@ The requirement as raised by the user (`m01141`), broken down line by line:
 | R1 | Write a command-line tool in Go, named `message` | Single binary, cross-compilable, no runtime needed | `go build` produces an executable, `message --version` prints output |
 | R2 | Mimic `time`, with the command and arguments following directly | `message -- make -j8`; everything after `--` is passed through | The child command's own `--version` / `-v` is not swallowed by `message` |
 | R3 | After the command finishes, send a message to the specified WeCom group and the Feishu group | Both channels supported; configure both, or only one | With one channel configured only one is sent; with two, they are sent concurrently |
-| R4 | Message body contains: ① the executed command and its arguments ② start time ③ finish time ④ Note | The Note comes from the `MESSAGE_BODY` environment variable, empty if unset | All four fields present; when `MESSAGE_BODY` is unset the line stays empty instead of disappearing |
+| R4 | Message body contains: ① the executed command and its arguments ② start time ③ finish time ④ Note | The Note value comes from the `MESSAGE_BODY` environment variable; when unset or blank it defaults to the English footer text (see R19), rendered as the last block of the message | All four fields present; when `MESSAGE_BODY` is unset the Note line shows the default text at the bottom instead of disappearing |
 | R5 | WeCom and Feishu robot tokens are passed in through the `MESSAGE_ROBOT` environment variable | One variable carries two channels; channel and token must be distinguishable | `wecom:<key>,feishu:<token>` works; malformed forms produce an explicit error |
 | R6 | Create the project, use version control, create a same-named repository on GitHub | Local git repository + remote | `git log` has commits, the remote main branch matches |
 | R7 | Configure automatic builds on GitHub, triggered by every new tag | Tag `v*` triggers the workflow; not every push publishes a release | After pushing `v0.1.0`, Actions produces a Release |
@@ -104,6 +104,18 @@ Constraints:
 - **Single-message budget**: the 4096-byte cap is a hard limit for the whole notification; the output may be shortened to fit and is never split across messages;
 - **Output is untrusted text**: captured output is arbitrary command text and can contain secrets, so it is sent to the configured robots and rendered inside safe code fences.
 
+### 2.7 Additional requirements: Note footer via MESSAGE_BODY (this round)
+
+| # | Additional requirement | Interpretation | Acceptance point |
+| --- | --- | --- | --- |
+| R19 | Make `MESSAGE_BODY` control the value after `Note:` and move the Note line to the very bottom of the message as small muted footer text; when `MESSAGE_BODY` is empty show a default English text | The Note footer is rendered after stdout/stderr, always as the last block. A non-blank `MESSAGE_BODY` is the text after `Note:`; an empty/whitespace-only `MESSAGE_BODY` uses `This message was sent by message (https://github.com/taylor840326/message).` The footer counts inside the existing 4096-byte whole-message budget and is trimmed only when necessary. Channel-native muted rendering: WeCom gray `<font color="comment">`, Feishu card `note` element, Slack `context` block, Discord embed `footer`, DingTalk quote line | `-dry-run` and all five channel payloads place exactly one `Note:` line last, after any stdout/stderr blocks; default text appears when `MESSAGE_BODY` is unset/blank; unit tests cover default/custom note, footer position, each channel's footer form, and the 4096-byte budget |
+
+Constraints:
+
+- **No new CLI flag or environment variable**: `MESSAGE_BODY` remains the only input; the footer is part of the same single message, never a separate push;
+- **Backward-compatible parsing**: existing `MESSAGE_BODY` values keep working and appear as the Note value (now as the trailing footer);
+- **Budget unchanged**: the 4096 UTF-8 byte limit and tail-truncation rules still apply; long metadata is trimmed before the footer is dropped.
+
 ## 3. Implicit requirements (not written by the user, but a wrapper must have them)
 
 These are the behavioural contracts of `time`-style tools; skipping them means breaking the user's script:
@@ -137,7 +149,7 @@ Every item below can be re-checked in the corresponding place in this repository
 - [x] `message -- sh -c 'exit 7'` exits with `7`
 - [x] After `message -- sh -c 'exit 7'` the group receives a message titled `❌ Command failed (exit code 7)`
 - [x] `message -- <nonexistent command>` exits `127` with a clear message on stderr
-- [x] When `MESSAGE_BODY` is unset, the last line of the message is an empty `Note:`
+- [x] When `MESSAGE_BODY` is unset or blank, the last block of the message is the default `Note:` footer; Note always follows stdout/stderr
 - [x] With only `wecom` configured Feishu receives nothing; with only `feishu` configured WeCom receives nothing
 - [x] With both configured they are sent concurrently, and a failure in one channel does not affect the other
 - [x] `MESSAGE_ROBOT=garbage` reports an error and skips pushing; the command still runs normally and the exit code is unchanged
@@ -159,3 +171,4 @@ Every item below can be re-checked in the corresponding place in this repository
 - [x] ANSI escape sequences are stripped from the captured copy only; newlines, spaces, indentation and characters are preserved
 - [x] Overlong stdout/stderr keeps the tail with a truncation marker and every channel payload stays within 4096 UTF-8 bytes
 - [x] Captured output is covered by unit tests for ANSI stripping, tail capture, truncation, UTF-8 safety, fence escaping and all five channels
+- [x] The `Note:` footer is always last, uses each channel's native muted style, and falls back to the default English text when `MESSAGE_BODY` is unset/blank

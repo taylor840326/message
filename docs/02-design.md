@@ -97,7 +97,7 @@ type Message struct {
 	Duration time.Duration // End - Start
 	ExitCode int
 	Signal   string        // non-empty means interrupted by a signal
-	Note     string        // MESSAGE_BODY, may be empty
+	Note     string        // MESSAGE_BODY value after `Note:`; empty falls back to DefaultNote
 	Stdout   string        // captured stdout (ANSI stripped), may be empty
 	Stderr   string        // captured stderr (ANSI stripped), may be empty
 }
@@ -113,21 +113,22 @@ type Message struct {
 | 4 | Duration | `Duration`; under 1s as `123ms`, otherwise `1.234s`/`3m20s` | — |
 | 5 | Exit code | `ExitCode` | — |
 | 6 | Host | `Hostname()`; the whole line is omitted if empty | 200 runes |
-| 7 | Note | `MESSAGE_BODY`; if empty the **label is kept and the value left empty** | 2000 runes |
-| 8 | `stdout:` section | `Message.Stdout`; omitted when empty; rendered as a fenced code block | whole-message 4096-byte budget, tail kept |
-| 9 | `stderr:` section | `Message.Stderr`; omitted when empty; rendered as a fenced code block | whole-message 4096-byte budget, tail kept |
+| 7 | `stdout:` section | `Message.Stdout`; omitted when empty; rendered as a fenced code block | whole-message 4096-byte budget, tail kept |
+| 8 | `stderr:` section | `Message.Stderr`; omitted when empty; rendered as a fenced code block | whole-message 4096-byte budget, tail kept |
+| 9 | `Note:` footer | Always last, after stdout/stderr; `MESSAGE_BODY` trimmed, or `DefaultNote` when unset/blank | 2000 runes, whole-message 4096-byte budget |
 
 ### 5.2 All renderings
 
-All text-like renderings go through `notify.render.go` (`Message.renderWith`): the whole report is capped at **4096 UTF-8 bytes**, the strictest single-message limit among the five channels (WeCom markdown). Existing `Command`/`Host`/`Note` fields are trimmed first, then the remaining budget is shared between the `stdout` and `stderr` sections; long output keeps its tail with a `… [truncated]` marker. Code fences grow longer than any backtick run in the body. Discord applies the same budget to `len(content) + 1 + embedTextLen(embed)`.
+All text-like renderings go through `notify/render.go` (`Message.renderWith`): the whole report is capped at **4096 UTF-8 bytes**, the strictest single-message limit among the five channels (WeCom markdown). Existing `Command`/`Host` fields are trimmed first, then the remaining budget is shared between the `stdout` and `stderr` sections, with the `Note:` footer rendered last and included in the budget; long output keeps its tail with a `… [truncated]` marker. Code fences grow longer than any backtick run in the body. Discord applies the same budget to `len(content) + 1 + embedTextLen(embed)` (the embed footer is counted).
 
 | Rendering | Used where | Characteristics |
 | --- | --- | --- |
-| `Text()` | `-dry-run` output, Feishu text fallback | Plain text, the title on the first line, then `Label: value` |
-| `Markdown()` | WeCom group robot (`msgtype=markdown`) | Bold title on the first line; fields as `> ` quote blocks; the command value wrapped in backticks |
-| `CardBody()` | Feishu interactive card `div.lark_md` | Bold labels; no backticks (lark_md has a different inline-code syntax) |
-| `SlackMarkdown()` | Slack incoming webhook | Slack mrkdwn: bold title `*...*`, `*Label*: value`, command wrapped in backticks, rendered within the shared 4096-byte budget |
-| `discordEmbed()` | Discord channel webhook | Embed with title, coloured status bar (green/orange/red) and one field per message field; values capped so the embed (plus any top-level mention `content`) fits the 4096-byte budget |
+| `Text()` | `-dry-run` output, Feishu text fallback | Plain text, the title on the first line, then `Label: value`; Note footer as the last plain-text line |
+| `Markdown()` | WeCom group robot (`msgtype=markdown`) | Bold title on the first line; fields as `> ` quote blocks; the command value wrapped in backticks; Note footer in gray `<font color="comment">` |
+| `CardBody()` | Feishu interactive card `div.lark_md` | Bold labels; no backticks (lark_md has a different inline-code syntax); the card sends the Note footer as a separate `note` element at the bottom |
+| `DingTalkMarkdown()` | DingTalk group robot (`msgtype=markdown`) | Markdown without gray-font support; Note footer rendered as a `> ` quote line |
+| `SlackMarkdown()` / Slack blocks | Slack incoming webhook | Slack mrkdwn: bold title `*...*`, `*Label*: value`, command wrapped in backticks; payload includes section blocks and a trailing `context` block for the Note footer |
+| `discordEmbed()` | Discord channel webhook | Embed with title, coloured status bar (green/orange/red) and one field per message field; Note footer uses the embed `footer`; values capped so the embed (plus any top-level mention `content`) fits the 4096-byte budget |
 
 The title (`Title()`) has three states:
 
@@ -423,7 +424,14 @@ The matrix is deliberately encoded in `Endpoint.SupportsFile()` / `FileSupportEr
 ## 15. Captured stdout/stderr (R18)
 
 - **Capture path**: `ExecuteWith` connects stdout/stderr to OS pipes and copies each through a goroutine to an `io.MultiWriter` — the caller's terminal writer (original bytes, no rewrite) and a `captureWriter` (ANSI stripper + 64 KiB tail ring). `Result.Stdout`/`Result.Stderr` are exposed; `Report` copies them into `notify.Message`.
-- **Format preservation**: the captured text keeps bytes/newlines/spaces/indentation; only complete ANSI control sequences are stripped from the captured copy (the terminal copy is untouched). Missing stream content is omitted from the notification (no empty `stdout:`/`stderr:` block); both present streams are rendered as separate fenced code blocks after the `Note` field.
+- **Format preservation**: the captured text keeps bytes/newlines/spaces/indentation; only complete ANSI control sequences are stripped from the captured copy (the terminal copy is untouched). Missing stream content is omitted from the notification (no empty `stdout:`/`stderr:` block); both present streams are rendered as separate fenced code blocks before the trailing `Note:` footer.
 - **Single-message cap**: channel limits differ — WeCom markdown is 4096 UTF-8 bytes, Feishu interactive cards/messages, DingTalk markdown, Slack text and Discord embeds have their own limits. Rendering uniformly targets **4096 UTF-8 bytes** for the whole message (the strictest), subtracting mention prefixes and Discord `content`. Long output keeps the tail + `… [truncated]`, and `Command`/`Host`/`Note` may be trimmed first. No multi-message splitting.
 - **Tests**: `capture_test.go`, `exec_test.go`, `send_test.go`, `notify/render_test.go`.
+
+## 16. Note footer via `MESSAGE_BODY` (R19)
+
+- **Input and default**: `MESSAGE_BODY` is the value after `Note:`; when unset/whitespace-only it falls back to `DefaultNote = "This message was sent by message (https://github.com/taylor840326/message)."`. The value is `strings.TrimSpace`-trimmed, capped at 2000 runes and included in the 4096-byte whole-message budget.
+- **Position**: the footer is always the last block, after captured `stdout`/`stderr` sections. It is one line/block inside the same notification, never a separate push.
+- **Channel-native muted rendering**: WeCom markdown wraps the line in `<font color="comment">` (gray); Feishu cards split the footer into a trailing `note` element (`plain_text`); Slack sends the body as section blocks and appends a `context` block (top-level `text` remains the fallback); Discord puts the line in embed `footer.text`; DingTalk renders a `> Note:` quote because its markdown has no font color; plain text keeps `Note: ...`.
+- **Trimming**: when over budget, `Command`/`Host`/`Note` are trimmed (ellipsis) before the output tail; if even the footer must shrink, it is head-trimmed and never violates the 4096-byte cap.
 

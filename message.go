@@ -81,7 +81,9 @@ Environment:
                   Targets: WeCom userid or mobile (or all); Feishu open_id/user_id
                   (or all); DingTalk mobile, userId (or all); Slack user ID,
                   here/channel/everyone/all; Discord user ID, &roleID, here/everyone/all.
-  MESSAGE_BODY    extra note; the line is left empty when unset
+  MESSAGE_BODY    Note footer value (shown as small muted text at the very
+                  bottom of the message); when unset it defaults to
+                  "This message was sent by message (https://github.com/taylor840326/message)."
   MESSAGE_STATE_DIR
                   directory for job records and background logs
                   (default ~/.message)
@@ -108,10 +110,11 @@ worker still records the interrupted result and reports it normally.
 Captured output:
   The command's stdout and stderr are streamed to the terminal unchanged and
   also captured (ANSI escape sequences stripped). Non-empty streams appear in
-  the notification as separate "stdout" and "stderr" code blocks. The whole
-  report is kept within 4096 UTF-8 bytes; longer output keeps its tail with a
-  truncation marker, and long Command/Note fields are trimmed as needed.
-  Capture is enabled by default; no extra option is required.
+  the notification as separate "stdout" and "stderr" code blocks before the
+  Note footer. The whole report is kept within 4096 UTF-8 bytes; longer output
+  keeps its tail with a truncation marker, and long Command/Note values are
+  trimmed as needed. Capture is enabled by default; no extra option is
+  required.
 `
 
 // Main implements the message command line: it parses args, runs the wrapped

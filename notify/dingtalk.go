@@ -124,7 +124,7 @@ func (e Endpoint) sendDingTalk(ctx context.Context, m Message) error {
 		suffix = "\n\n" + dingTalkMentionText(e.Mentions)
 		p.At = dingTalkMentionAt(e.Mentions)
 	}
-	p.Markdown.Text = m.render(styleMarkdown, "", suffix, MaxMessageBytes)
+	p.Markdown.Text = m.render(styleDingTalk, "", suffix, MaxMessageBytes)
 
 	body, err := json.Marshal(p)
 	if err != nil {
